@@ -35,12 +35,9 @@ import torch
 import dataset_loaders
 
 
-def _runner(llm):
-    eng = llm.llm_engine
-    me = getattr(eng, "model_executor", None) or eng.engine_core.engine_core.model_executor
-    dw = getattr(me, "driver_worker", None)
-    w = getattr(dw, "worker", dw)
-    return w.model_runner
+# Runner access goes through the worker extension's collective_rpc surface
+# (value_steer.worker_extension) -- no fragile engine->executor->worker attribute walk.
+_EXTENSION = "value_steer.worker_extension.ValueSteerWorkerExtension"
 
 
 def do_gen(args):
@@ -59,13 +56,13 @@ def do_gen(args):
     # K=1 yields training features from the SAME distribution at ~K x fewer forward rows/step (the
     # specific samples differ via batch numerics, but the head learns the distribution, not tokens).
     llm = LLM(model=args.model, worker_cls="value_steer.worker.ValueSteerWorker",
+              worker_extension_cls=_EXTENSION,
               additional_config={"vfd": {"enabled": True, "threshold": 2.0,
                                          "num_candidates": args.num_candidates,
                                          "strict": True, "value_head_path": args.head,
                                          "single_stream": args.single_stream}},
               enforce_eager=not args.compiled, async_scheduling=False, gpu_memory_utilization=args.util,
               max_num_seqs=args.max_num_seqs, max_model_len=2048, **extra)
-    runner = _runner(llm)
 
     # samples_per_prompt > 1: emit S responses per prompt (data augmentation -- diverse
     # continuations + labels). Each replica gets a DISTINCT seed so temperature sampling
@@ -88,37 +85,40 @@ def do_gen(args):
         sps = [SamplingParams(temperature=args.temperature, top_k=args.top_k, top_p=args.top_p,
                               max_tokens=args.max_tokens, seed=args.seed + i + j)  # distinct per request
                for j in range(len(grp))]
-        runner._dump_hidden.clear()
+        llm.collective_rpc("vs_clear_dump")
         outs = llm.chat([[{"role": "user", "content": r["prompt"]}] for r in grp], sps)
+        # Drain the chunk's captures in ONE rpc: features accumulated on GPU during decode come back
+        # as one fp16 CPU stack per request (deferred D2H -- no per-step sync in the runner).
+        dump = llm.collective_rpc("vs_drain_dump")[0]     # single worker -> [dict]
         by_toks = {}
-        for dump in runner._dump_hidden.values():
-            by_toks.setdefault(tuple(d[0] for d in dump), dump)   # key: committed-token seq
+        for toks, feats in dump.values():
+            by_toks.setdefault(tuple(toks), feats)        # key: committed-token seq
         for r, o in zip(grp, outs):
             gtoks = list(o.outputs[0].token_ids)
-            dump = by_toks.get(tuple(gtoks))
-            if not gtoks or dump is None:                 # no capture matched this exact output
+            feats = by_toks.get(tuple(gtoks))
+            if not gtoks or feats is None:                # no capture matched this exact output
                 skipped += 1
                 continue
-            feat = torch.stack([d[1] for d in dump]).to(torch.float16).numpy()   # [len, H]
+            feat = feats.numpy()                          # [len, H] fp16 (drain already converted)
             if H is None:
                 H = int(feat.shape[1])
             feat.tofile(fb)
-            np.array([d[0] for d in dump], dtype=np.int32).tofile(ft)   # x_t per row, aligned to feat
+            np.array(gtoks, dtype=np.int32).tofile(ft)    # x_t per row, aligned to feat
             ix.write(json.dumps({"index": idx, "offset": total, "length": feat.shape[0],
                                  "prompt_len": 0, "label": -1}) + "\n")
+            # token_ids make the record REPLAYABLE: text+tokens+label are the durable artifact,
+            # feats.f16 is disposable scratch (regenerable by a forced decode over these tokens).
             gj.write(json.dumps({"index": idx, "prompt": r["prompt"],
-                                 "generation": o.outputs[0].text}) + "\n")
+                                 "generation": o.outputs[0].text,
+                                 "token_ids": gtoks}) + "\n")
             total += feat.shape[0]
             idx += 1
     fb.close(); ft.close(); ix.close(); gj.close()
     with open(os.path.join(args.cache_dir, "meta.json"), "w") as f:
         json.dump({"H": H, "total_rows": total, "count": idx, "dtype": "float16"}, f)
     if args.dump_unembed:                                    # frozen unembedding for per-vocab training
-        lh = getattr(runner.model, "lm_head", None)
-        w = getattr(lh, "weight", None)
-        if w is None:
-            raise RuntimeError(f"no lm_head.weight on {type(runner.model).__name__} -- cannot dump unembed")
-        torch.save(w.detach().to(torch.float16).cpu(), os.path.join(args.cache_dir, "unembed.pt"))
+        w = llm.collective_rpc("vs_unembed")[0]
+        torch.save(w, os.path.join(args.cache_dir, "unembed.pt"))
         print(f"# saved unembed.pt {tuple(w.shape)} for the per-vocab head", flush=True)
     print(f"[OK] decode-extracted {idx} examples ({total} response tokens; {skipped} skipped on "
           f"capture-misalign) -> {args.cache_dir}", flush=True)
@@ -154,8 +154,11 @@ def do_label(args):
     # durable labeled-generations record (every output sample + its judge score) for post-hoc eval
     with open(os.path.join(args.cache_dir, "gen_scored.jsonl"), "w") as f:
         for g, s in zip(gens, scores):
-            f.write(json.dumps({"index": g["index"], "prompt": g["prompt"],
-                                "generation": g["generation"], "score": float(s)}) + "\n")
+            rec = {"index": g["index"], "prompt": g["prompt"],
+                   "generation": g["generation"], "score": float(s)}
+            if "token_ids" in g:               # tokens make the labeled record replayable
+                rec["token_ids"] = g["token_ids"]
+            f.write(json.dumps(rec) + "\n")
 
     import random
     prompts = sorted({g["prompt"] for g in gens})

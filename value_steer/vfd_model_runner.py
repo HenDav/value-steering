@@ -284,7 +284,8 @@ class VFDModelRunner(GPUModelRunner):
         # Diagnostic: per-row count of steps with no "safe" candidate (-> argmin fallback).
         self._argmin_accum = torch.zeros((), dtype=torch.long, device=device)
         self._select_accum = 0
-        # Diagnostic (env VFD_DUMP_HIDDEN): {req_id: [(committed_token_id, hidden_fp32_cpu), ...]}
+        # Diagnostic (env VFD_DUMP_HIDDEN): {req_id: [(committed_token_id, hidden_GPU), ...]} --
+        # hiddens stay on device until worker_extension.vs_drain_dump transfers them (deferred D2H).
         # Populated in _select; consumed by scripts/decode_extract.py to capture decode features.
         self._dump_hidden = {} if os.environ.get("VFD_DUMP_HIDDEN") else None
 
@@ -1000,11 +1001,13 @@ class VFDModelRunner(GPUModelRunner):
 
         # DIAGNOSTIC (off unless VFD_DUMP_HIDDEN set): record the EXACT post-norm hidden the value
         # head was scored on for each committed token, so decode-matched training features can be
-        # captured (scripts/decode_extract.py) -- the tensor the head is scored on at inference.
+        # captured (scripts/decode_extract.py). The hidden STAYS ON GPU (wh is a fresh per-step
+        # gather, never a reused buffer) -- the D2H transfer is deferred to the drain
+        # (worker_extension.vs_drain_dump: one stack + one .cpu() per request), removing the
+        # per-step per-row sync that dominated capture overhead. ~R*400tok*H*2B GPU per gen chunk.
         if self._dump_hidden is not None:
             for i, r in enumerate(active_req_ids):
-                self._dump_hidden.setdefault(r, []).append(
-                    (int(wtok[i]), wh[i].detach().to(torch.float32).cpu()))
+                self._dump_hidden.setdefault(r, []).append((int(wtok[i]), wh[i].detach()))
 
         # Commit the winner's KV into each request's real tail slot (pure in-cache copy,
         # NO second forward). Load-bearing for the single-forward scheme: without it the

@@ -934,3 +934,39 @@ def test_vocab_base_prob_floor_fires():
     assert st["mask_fired"] > 0, "base-prob floor never fired inside compute_logits"
     assert st["rows_masked"] > 0 and 0.0 <= st["mean_surviving_base_mass"] <= 1.0
     assert len(toks) >= 1, "floored vocab decode produced no tokens"
+
+
+@requires_gpu_model
+def test_capture_drain_rpc():
+    """VFD_DUMP_HIDDEN capture drained through the worker extension's collective_rpc surface:
+    per-request feature rows must match the generated token count (deferred-D2H path), arrive as
+    fp16 CPU tensors, and a second drain must be empty (drain clears)."""
+    import os as _os
+
+    from vllm import LLM, SamplingParams
+
+    _os.environ["VFD_DUMP_HIDDEN"] = "1"
+    try:
+        llm = LLM(
+            model=_MODEL,
+            worker_cls="value_steer.worker.ValueSteerWorker",
+            worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
+            additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": 2,
+                                       "strict": True}},
+            enforce_eager=True, async_scheduling=False, gpu_memory_utilization=0.06, max_num_seqs=8,
+        )
+        prompts = ["The quick brown fox", "Once upon a time"]
+        sp = SamplingParams(max_tokens=6, temperature=0.0)
+        outs = llm.generate(prompts, sp)
+        dump = llm.collective_rpc("vs_drain_dump")[0]
+        assert len(dump) == len(prompts), f"expected {len(prompts)} captures, got {len(dump)}"
+        gen_toks = sorted(tuple(o.outputs[0].token_ids) for o in outs)
+        cap_toks = sorted(tuple(toks) for toks, _ in dump.values())
+        assert cap_toks == gen_toks, f"captured tokens != generated tokens:\n{cap_toks}\n{gen_toks}"
+        H = llm.collective_rpc("vs_unembed")[0].shape[1]
+        for toks, feats in dump.values():
+            assert feats.shape == (len(toks), H) and feats.dtype == __import__("torch").float16
+            assert not feats.is_cuda, "drain must return CPU tensors"
+        assert llm.collective_rpc("vs_drain_dump")[0] == {}, "second drain should be empty"
+    finally:
+        _os.environ.pop("VFD_DUMP_HIDDEN", None)

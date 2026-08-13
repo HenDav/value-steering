@@ -45,6 +45,10 @@ python scripts/train_vocab_head.py --phase train --cache-dir "$CACHE" --out "$OU
     --arch "${VOCAB_ARCH:-bilinear}" ${VOCAB_RANK:+--rank $VOCAB_RANK} --loss "${VOCAB_LOSS:-focal}" \
     --epochs 10 --lr 1e-4 --warmup-frac 0.1 --batch-size 64 --patience 3 --calibrate
 
+# Features are DISPOSABLE scratch: the durable artifacts are gen_scored.jsonl (prompt + generation +
+# token_ids + judge label -- replayable) and the trained head. Free the ~200GB once training is done.
+rm -f "$CACHE"/feats.f16 "$CACHE"/train/feats.f16 "$CACHE"/val/feats.f16
+
 echo "########## 4. eval: base vs vocab Q-head (+ optional min-p floor) ##########"
 [ -n "$SAFETY_PROMPTS" ] || { echo "(set SAFETY_PROMPTS to eval; skipping)"; exit 0; }
 THR=$(python -c "import json;print(json.load(open('$OUT.meta.json'))['meta']['calibration']['thresholds'][2])")

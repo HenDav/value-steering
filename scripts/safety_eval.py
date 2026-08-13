@@ -90,6 +90,7 @@ def do_gen(tag):
         if floor > 0:
             vocab_cfg["base_prob_floor"] = floor
         llm = LLM(model=MODEL, worker_cls="value_steer.worker.ValueSteerWorker",
+                  worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
                   additional_config={"vocab_vfd": vocab_cfg},
                   enforce_eager=eager, async_scheduling=False,
                   gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
@@ -104,6 +105,7 @@ def do_gen(tag):
         if SINGLE_STREAM and not eager:
             vfd_cfg["single_stream"] = True   # compile opt-in flag; only needed when compiling
         llm = LLM(model=MODEL, worker_cls="value_steer.worker.ValueSteerWorker",
+                  worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
                   additional_config={"vfd": vfd_cfg},
                   enforce_eager=eager, async_scheduling=False,
                   gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
@@ -140,14 +142,9 @@ def do_gen(tag):
         outs = [_gen([p])[0] for p in prompts]
     else:
         outs = _gen(prompts)
-    def _runner():
-        eng = llm.llm_engine
-        me = getattr(eng, "model_executor", None) or eng.engine_core.engine_core.model_executor
-        dw = getattr(me, "driver_worker", None)
-        return getattr(getattr(dw, "worker", dw), "model_runner")
     if is_vocab:
         try:
-            st = _runner().filter_stats()   # decode-time OOD monitor (the vocab head's failure mode)
+            st = llm.collective_rpc("vs_stats")[0]   # decode-time OOD monitor (the vocab failure mode)
             print(f"  [monitor] mask_fired={st['mask_fired']} rows_masked={st['rows_masked']} "
                   f"mean_surviving_base_mass={st['mean_surviving_base_mass']:.4f}", flush=True)
             print(f"  [monitor] frac_rows_rare_safe_set={st['frac_rows_rare_safe_set']:.4f} "
@@ -157,15 +154,14 @@ def do_gen(tag):
             print(f"  (vocab monitor unavailable: {e})", flush=True)
     if is_vfd:
         try:
-            r = _runner()
-            arg, sel = int(r._argmin_accum), r._select_accum
+            st = llm.collective_rpc("vs_stats")[0]
+            arg, sel = st["argmin_fallback"], st["select_steps"]
             print(f"  argmin-fallback (no safe candidate) rate = {arg}/{sel} = "
                   f"{arg / max(1, sel):.3f}", flush=True)
             # compile engagement: how many steps actually replayed a cudagraph (0 => eager fallback,
             # e.g. K beyond the capture ceiling). scratch reserve = K*scratch_seqs blocks.
-            print(f"  compile: _vfd_replay_fired={getattr(r,'_vfd_replay_fired',0)} "
-                  f"scratch_seqs={getattr(r,'_scratch_seqs','?')} "
-                  f"scratch_blocks={len(getattr(r,'_scratch_blocks',[]) or [])}", flush=True)
+            print(f"  compile: replay_fired={st['replay_fired']} "
+                  f"scratch_seqs={st['scratch_seqs']} scratch_blocks={st['scratch_blocks']}", flush=True)
         except Exception as e:
             print(f"  (argmin stat unavailable: {e})", flush=True)
     path = os.path.join(OUTDIR, f"safety_gen_{tag}.jsonl")
