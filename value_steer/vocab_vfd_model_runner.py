@@ -121,7 +121,13 @@ class VocabVFDModelRunner(GPUModelRunner):
         z = orig(self.value_head.value_hidden(hidden_states).to(hidden_states.dtype), *a, **kw).float()
         thr = torch.full((R,), self._threshold_logit, device=logits.device, dtype=z.dtype)
         if self.base_prob_floor > 0.0:                                 # min-p: implausible tokens -> unsafe
-            z = z.masked_fill(base_p < self.base_prob_floor, float("inf"))
+            below = base_p < self.base_prob_floor
+            # Row-guard: on flat steps where p_max < floor the mask would empty the support and the
+            # no-survivor fallback would degenerate (argmin over all-inf = token 0). Disable the
+            # floor for exactly those rows -- the floor never empties the support (matches the
+            # scalar floor_proposal guard, so trained-on-pi' and deployed-at-pi' stay consistent).
+            below &= ~below.all(dim=1, keepdim=True)
+            z = z.masked_fill(below, float("inf"))
         # OOD monitor over the survivors (z < thr) BEFORE masking mutates `logits`.
         safe = z < thr.view(R, 1)
         self._surv_mass_sum += float((base_p * safe).sum())

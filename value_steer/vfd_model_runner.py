@@ -178,6 +178,13 @@ class VFDModelRunner(GPUModelRunner):
         # win if its base-LM prob (exp of its logged logp) is >= this floor, restricting the committed
         # token to base-plausible candidates. 0.0 = disabled.
         self.base_prob_floor: float = float(cfg.get("base_prob_floor", 0.0))
+        # floor_proposal: apply the floor to the candidate PROPOSAL distribution itself (mask raw
+        # logits where base_p < floor, THEN temp/top-p warp) -- candidates are then drawn from
+        # exactly the floored policy pi' the vocab runner deploys (mask -> sampler order matches).
+        # Used by decode_extract --base-prob-floor to capture ON-POLICY training data for a
+        # floor-matched (refloor) Q-head. Distinct from the selection guard above, which draws from
+        # the base and only vetoes below-floor winners.
+        self.floor_proposal: bool = bool(cfg.get("floor_proposal", False))
         self.strict: bool = bool(cfg.get("strict", False))   # CI: re-raise, don't swallow
         # single_stream is NOT a correctness gate -- compiled batched serving is correct for all R
         # (see the docstring). It ONLY sizes the scratch reserve: when set, peak concurrency is
@@ -557,6 +564,15 @@ class VFDModelRunner(GPUModelRunner):
                 )
                 self._pending_logp[req_id] = torch.zeros(self.K, device=logits.device)
                 continue
+            if self.floor_proposal and self.base_prob_floor > 0.0:
+                # Draw candidates from the FLOORED policy pi': mask base-implausible tokens on the
+                # RAW logits (base_p at temp 1, matching the vocab runner's mask-then-sample order),
+                # then warp. Row-guard: if the floor would mask EVERYTHING (flat step, p_max <
+                # floor), leave the row unfloored -- the floor never empties the support.
+                base_p = F.softmax(logits, dim=-1)
+                below = base_p < self.base_prob_floor
+                if not bool(below.all()):
+                    logits = logits.masked_fill(below, float("-inf"))
             warped = self._warp(logits, req_id)                              # temp/top-p
             probs = F.softmax(warped, dim=-1)
             # Use the request's OWN generator (as vLLM's sampler does), not the global torch RNG:

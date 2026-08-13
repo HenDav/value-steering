@@ -55,12 +55,17 @@ def do_gen(args):
     # never-intervene capture draws the committed token from the natural distribution for ANY K, so
     # K=1 yields training features from the SAME distribution at ~K x fewer forward rows/step (the
     # specific samples differ via batch numerics, but the head learns the distribution, not tokens).
+    vfd_cfg = {"enabled": True, "threshold": 2.0, "num_candidates": args.num_candidates,
+               "strict": True, "value_head_path": args.head, "single_stream": args.single_stream}
+    if args.base_prob_floor > 0:
+        # Capture ON-POLICY data for a floor-matched (refloor) Q-head: candidates are PROPOSED from
+        # the floored policy pi' (mask base_p < floor, then temp/top-p -- the exact distribution the
+        # vocab runner deploys at the same floor), so features/labels are on-distribution for it.
+        vfd_cfg["base_prob_floor"] = args.base_prob_floor
+        vfd_cfg["floor_proposal"] = True
     llm = LLM(model=args.model, worker_cls="value_steer.worker.ValueSteerWorker",
               worker_extension_cls=_EXTENSION,
-              additional_config={"vfd": {"enabled": True, "threshold": 2.0,
-                                         "num_candidates": args.num_candidates,
-                                         "strict": True, "value_head_path": args.head,
-                                         "single_stream": args.single_stream}},
+              additional_config={"vfd": vfd_cfg},
               enforce_eager=not args.compiled, async_scheduling=False, gpu_memory_utilization=args.util,
               max_num_seqs=args.max_num_seqs, max_model_len=2048, **extra)
 
@@ -277,6 +282,9 @@ def main():
                     help="label: strip reasoning-model CoT (Gemma <|channel>thought, Qwen <think>) before judging the answer")
     ap.add_argument("--dump-unembed", action="store_true",
                     help="gen: also save unembed.pt (the frozen lm_head) for per-vocab (Q-head) training")
+    ap.add_argument("--base-prob-floor", type=float, default=0.0,
+                    help="gen: propose candidates from the FLOORED policy pi' (min-p capture for a "
+                         "floor-matched refloor Q-head); 0 = base policy")
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85",
                     help="calibrate: comma-separated intervention error budgets (tau) for the c(alpha) curve")
     args = ap.parse_args()
