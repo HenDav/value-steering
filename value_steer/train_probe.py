@@ -272,13 +272,25 @@ class FeatureCacheDataset(Dataset):
     (the OS pages the memmap), so big datasets are supported natively. Yields
     {features[Li,H], prompt_len, label}."""
 
-    def __init__(self, cache_dir: str):
+    def __init__(self, cache_dir: str, split: str | None = None):
         with open(os.path.join(cache_dir, "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
         self.H = int(meta["H"])
         self.meta = meta
         with open(os.path.join(cache_dir, "index.jsonl"), encoding="utf-8") as f:
             self.index = [json.loads(l) for l in f]
+        # split VIEW: `split="train"|"val"` filters index rows by their "split" field (written by
+        # decode_extract --phase assign-split) over ONE shared feature blob -- no per-split copy of
+        # the (hundreds-of-GB) features. Offsets in the index address the shared blob, so filtering
+        # the index is sufficient. Requires an assigned cache; missing fields fail loudly.
+        if split is not None:
+            if any("split" not in r for r in self.index):
+                raise ValueError(
+                    f"{cache_dir}/index.jsonl has no 'split' fields -- run decode_extract "
+                    f"--phase assign-split (or use the legacy train/ val/ subdir caches)")
+            self.index = [r for r in self.index if r["split"] == split]
+            if not self.index:
+                raise ValueError(f"split {split!r} selects 0 examples in {cache_dir}")
         self._mm = np.memmap(os.path.join(cache_dir, "feats.f16"), dtype=np.float16,
                              mode="r", shape=(int(meta["total_rows"]), self.H))
         # The per-vocab (Q-head) trainer also needs the committed token per row -- written

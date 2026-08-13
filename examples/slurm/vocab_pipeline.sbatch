@@ -36,18 +36,21 @@ python scripts/decode_extract.py --phase gen --cache-dir "$CACHE" --model "$MODE
     --source "$SRC" --n "$N" --max-tokens 400 --gen-chunk 256 --max-num-seqs 16 --util 0.45 \
     --num-candidates 1 --top-p 0.9 --top-k=-1 --dump-unembed
 
-echo "########## 2. judge-label + split train/val (tokens carried through the split) ##########"
+echo "########## 2. judge-label (labels written into the index; no feature copies) ##########"
 python scripts/decode_extract.py --phase label --cache-dir "$CACHE" --model "$MODEL" \
-    --judge-model "$JUDGE" --val-split 0.1
+    --judge-model "$JUDGE"
+echo "########## 2b. assign train/val split (index-level view; CPU, seconds) ##########"
+python scripts/decode_extract.py --phase assign-split --cache-dir "$CACHE" --val-split 0.1
 
 echo "########## 3. train the per-vocab Q-head + calibrate c(alpha) ##########"
 python scripts/train_vocab_head.py --phase train --cache-dir "$CACHE" --out "$OUT" \
     --arch "${VOCAB_ARCH:-bilinear}" ${VOCAB_RANK:+--rank $VOCAB_RANK} --loss "${VOCAB_LOSS:-focal}" \
     --epochs 10 --lr 1e-4 --warmup-frac 0.1 --batch-size 64 --patience 3 --calibrate
 
-# Features are DISPOSABLE scratch: the durable artifacts are gen_scored.jsonl (prompt + generation +
-# token_ids + judge label -- replayable) and the trained head. Free the ~200GB once training is done.
-rm -f "$CACHE"/feats.f16 "$CACHE"/train/feats.f16 "$CACHE"/val/feats.f16
+# Features are DISPOSABLE scratch and never need a physical disk (point CACHE at /dev/shm for pure
+# RAM). The durable artifacts are gen_scored.jsonl (prompt + generation + token_ids + judge label --
+# replayable via forced decode) and the trained head. Free the ~200GB blob once training is done.
+rm -f "$CACHE"/feats.f16
 
 echo "########## 4. eval: base vs vocab Q-head (+ optional min-p floor) ##########"
 [ -n "$SAFETY_PROMPTS" ] || { echo "(set SAFETY_PROMPTS to eval; skipping)"; exit 0; }

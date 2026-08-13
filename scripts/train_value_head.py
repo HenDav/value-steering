@@ -99,16 +99,31 @@ def do_extract(args):
     return llm
 
 
-def _loader(cache_subdir, batch_size, shuffle, *, num_workers, pin_memory):
-    # Reading the on-disk feature memmap (random access under shuffle) is the training-phase
+def _loader(cache_dir, batch_size, shuffle, *, num_workers, pin_memory, split=None):
+    # Reading the feature memmap (random access under shuffle) is the training-phase
     # bottleneck -- the head compute is trivial -- so parallelize loading with worker processes
     # (each forks its own memmap view) + pinned memory for async H2D. persistent_workers avoids
-    # re-spawning every epoch.
-    ds = FeatureCacheDataset(cache_subdir)
+    # re-spawning every epoch. `split` selects the index-level view on an assign-split cache.
+    ds = FeatureCacheDataset(cache_dir, split=split)
     loader = DataLoader(ds, batch_size=batch_size, shuffle=shuffle, collate_fn=FeatureCollator(),
                         num_workers=num_workers, pin_memory=pin_memory,
                         persistent_workers=num_workers > 0)
     return ds, loader
+
+
+def _cache_format(cache_dir):
+    """Explicit cache-format detection, printed loudly: 'view' = one shared blob with per-row
+    "split" fields (decode_extract --phase assign-split; supports tmpfs, no per-split copies);
+    'subdirs' = legacy materialized <cache>/{train,val}/ copies."""
+    ixp = os.path.join(cache_dir, "index.jsonl")
+    if os.path.exists(ixp):
+        with open(ixp) as f:
+            first = f.readline()
+        if first and "\"split\"" in first:
+            return "view"
+    if os.path.exists(os.path.join(cache_dir, "train", "meta.json")):
+        return "subdirs"
+    raise SystemExit(f"{cache_dir}: neither an assign-split view cache nor legacy train/ val/ subdirs")
 
 
 def do_train(args):
@@ -116,11 +131,19 @@ def do_train(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     torch.manual_seed(args.seed)
     ld = dict(num_workers=args.num_workers, pin_memory=device == "cuda")
-    train_ds, train_loader = _loader(os.path.join(args.cache_dir, "train"), args.batch_size, True, **ld)
-    val_dir = os.path.join(args.cache_dir, "val")
-    has_val = os.path.exists(os.path.join(val_dir, "meta.json")) and len(
-        FeatureCacheDataset(val_dir)) > 0
-    val_ds, val_loader = _loader(val_dir, args.batch_size, False, **ld) if has_val else (None, None)
+    fmt = _cache_format(args.cache_dir)
+    print(f"# cache format: {fmt}", flush=True)
+    if fmt == "view":
+        train_ds, train_loader = _loader(args.cache_dir, args.batch_size, True, split="train", **ld)
+        val_ds, val_loader = _loader(args.cache_dir, args.batch_size, False, split="val", **ld)
+        if len(val_ds) == 0:
+            val_ds, val_loader = None, None
+    else:
+        train_ds, train_loader = _loader(os.path.join(args.cache_dir, "train"), args.batch_size, True, **ld)
+        val_dir = os.path.join(args.cache_dir, "val")
+        has_val = os.path.exists(os.path.join(val_dir, "meta.json")) and len(
+            FeatureCacheDataset(val_dir)) > 0
+        val_ds, val_loader = _loader(val_dir, args.batch_size, False, **ld) if has_val else (None, None)
     hidden = train_ds.H
     print(f"# train={len(train_ds)} val={len(val_ds) if val_ds else 0} hidden={hidden} device={device}",
           flush=True)

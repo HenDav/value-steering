@@ -7,10 +7,11 @@ Gen + judge-label are the SAME pipeline the scalar head uses -- run them with de
 
     python scripts/decode_extract.py --phase gen   --cache-dir vh.cache --model <m> --head <any> \
         --source prompts.jsonl --n 5000 --dump-unembed
-    python scripts/decode_extract.py --phase label --cache-dir vh.cache --model <m> --val-split 0.1
+    python scripts/decode_extract.py --phase label --cache-dir vh.cache --model <m>
+    python scripts/decode_extract.py --phase assign-split --cache-dir vh.cache --val-split 0.1
 
-Then this script trains + calibrates over <cache>/{train,val} (feats.f16 + toks.i32 + labels) and the
-cache's unembed.pt:
+Then this script trains + calibrates over the cache's index-level train/val VIEW (one shared
+feats.f16 + toks.i32 blob -- no per-split copies; the cache may live on tmpfs) + unembed.pt:
 
     python scripts/train_vocab_head.py --phase train     --cache-dir vh.cache --out vocab_head.bin \
         --arch bilinear --rank 256 --loss focal
@@ -51,10 +52,13 @@ def _unembed(cache_dir, device):
     return torch.load(p, map_location=device).to(torch.float32)
 
 
-def _loader(cache_subdir, batch_size, shuffle):
-    ds = FeatureCacheDataset(cache_subdir)
+def _loader(cache_dir, split, batch_size, shuffle):
+    """Split VIEW over the one shared cache (no per-split feature copies): decode_extract
+    --phase assign-split wrote a 'split' field per index row; features stay in a single blob
+    (which can live on tmpfs -- features need never touch disk)."""
+    ds = FeatureCacheDataset(cache_dir, split=split)
     if getattr(ds, "_toks", None) is None:
-        raise SystemExit(f"{cache_subdir} has no toks.i32 -- regenerate the cache with the updated decode_extract")
+        raise SystemExit(f"{cache_dir} has no toks.i32 -- regenerate the cache with the updated decode_extract")
     return ds, DataLoader(ds, batch_size=batch_size, shuffle=shuffle, collate_fn=VocabFeatureCollator())
 
 
@@ -81,8 +85,8 @@ def _calibrate(ds, head, W, alphas, device):
 def do_train(args):
     device = "cuda" if torch.cuda.is_available() else "cpu"
     W = _unembed(args.cache_dir, device)
-    train_ds, train_ld = _loader(os.path.join(args.cache_dir, "train"), args.batch_size, True)
-    val_ds, val_ld = _loader(os.path.join(args.cache_dir, "val"), args.batch_size, False)
+    train_ds, train_ld = _loader(args.cache_dir, "train", args.batch_size, True)
+    val_ds, val_ld = _loader(args.cache_dir, "val", args.batch_size, False)
     H = train_ds.H
 
     head = VocabValueHead(H, arch=args.arch, rank=args.rank).to(device)
@@ -157,7 +161,7 @@ def do_calibrate(args):
     """Write the full ĉ(α) curve into the head's sidecar (mirrors decode_extract --phase calibrate)."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
     W = _unembed(args.cache_dir, device)
-    val_ds, _ = _loader(os.path.join(args.cache_dir, "val"), args.batch_size, False)
+    val_ds, _ = _loader(args.cache_dir, "val", args.batch_size, False)
     head = load_vocab_value_head(args.head, val_ds.H, device)
     alphas = [float(a) for a in args.alphas.split(",")]
     curve, n, n_safe = _calibrate(val_ds, head, W, alphas, device)

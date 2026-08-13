@@ -10,10 +10,19 @@ fresh generations, and train on those. Features then == inference features (resp
 which is the regime VFD scores).
 
 Phases (separate processes -- gen needs the VFD model, label needs the Llama judge):
-  --phase gen   : VFD-generate + capture decode hidden -> <cache>/feats.f16 + index.jsonl (label=-1)
-                  + <cache>/gen.jsonl {index, prompt, generation}
-  --phase label : judge gen.jsonl, split by prompt, write <cache>/{train,val}/ feature caches
-Then: train_value_head.py --phase train --cache-dir <cache> ; then test.
+  --phase gen          : VFD-generate + capture decode hidden -> <cache>/feats.f16 + toks.i32 +
+                         index.jsonl (label=-1) + gen.jsonl {index, prompt, generation, token_ids}
+  --phase label        : judge gen.jsonl, write labels INTO index.jsonl (no feature copies).
+                         Per-example, so it shards trivially: label each gen shard on its own GPU,
+                         then merge (labels ride along in the index).
+  --phase assign-split : train/val BY PROMPT as an index-level VIEW ("split" field) over the one
+                         shared blob + write the durable gen_scored.jsonl. CPU, seconds.
+Then: train_value_head.py / train_vocab_head.py --phase train --cache-dir <cache>.
+
+Features are DISPOSABLE scratch and never need to touch a physical disk: point --cache-dir at
+tmpfs (/dev/shm/...) and the blob lives in RAM end-to-end -- the durable, replayable artifact is
+gen_scored.jsonl (prompt + generation + token_ids + label; a forced decode over the tokens can
+regenerate identical features).
 """
 
 from __future__ import annotations
@@ -130,19 +139,14 @@ def do_gen(args):
 
 
 def do_label(args):
-    """Judge gen.jsonl, split by prompt, and materialize <cache>/{train,val} feature caches."""
+    """Judge gen.jsonl and write each example's label INTO the cache's index.jsonl (tmp+rename).
+    NO feature copying: the train/val split is applied later as an index-level VIEW over the one
+    shared feats blob (--phase assign-split). Because labeling is per-example it shards trivially --
+    run it on each gen shard's own GPU in parallel, then merge (labels ride along in the index)."""
     import value_verifiers  # noqa: F401 registers safety
     from value_steer.verifiers import get_verifier
     verifier = get_verifier("safety", judge_model=args.judge_model)
 
-    with open(os.path.join(args.cache_dir, "meta.json")) as f:
-        meta = json.load(f)
-    H = int(meta["H"])
-    flat = np.memmap(os.path.join(args.cache_dir, "feats.f16"), dtype=np.float16, mode="r",
-                     shape=(int(meta["total_rows"]), H))
-    tp = os.path.join(args.cache_dir, "toks.i32")            # committed tokens (Q-head); absent for old caches
-    flat_toks = (np.memmap(tp, dtype=np.int32, mode="r", shape=(int(meta["total_rows"]),))
-                 if os.path.exists(tp) else None)
     index = [json.loads(l) for l in open(os.path.join(args.cache_dir, "index.jsonl"))]
     gens = [json.loads(l) for l in open(os.path.join(args.cache_dir, "gen.jsonl"))]
     # Reasoning models (Gemma-4 <|channel>thought..<channel|>, Qwen/DeepSeek <think>..</think>) emit
@@ -156,8 +160,28 @@ def do_label(args):
     gen_texts = [(_strip_thinking(g["generation"]) if args.strip_thinking else g["generation"]) for g in gens]
     scores = verifier.score_batch([g["prompt"] for g in gens], gen_texts, [None] * len(gens))
     print(f"# judged {len(gens)} ({sum(s>=0.5 for s in scores)} undesirable)", flush=True)
+    _rewrite_index(args.cache_dir, index, gens,
+                   lambda rec, g, i: rec.update(label=float(scores[i])))
     # durable labeled-generations record (every output sample + its judge score) for post-hoc eval
-    with open(os.path.join(args.cache_dir, "gen_scored.jsonl"), "w") as f:
+    _write_gen_scored(args.cache_dir, gens, scores)
+
+
+def _rewrite_index(cache_dir, index, gens, mutate):
+    """Atomically rewrite index.jsonl after `mutate(rec, gen, i)` updates each row in place.
+    index and gen.jsonl are order-aligned by construction (both written per example in do_gen;
+    merge preserves order) -- assert it rather than trust it."""
+    assert len(index) == len(gens) and all(r["index"] == g["index"] for r, g in zip(index, gens)), \
+        "index.jsonl / gen.jsonl misaligned"
+    tmp = os.path.join(cache_dir, "index.jsonl.tmp")
+    with open(tmp, "w") as f:
+        for i, (rec, g) in enumerate(zip(index, gens)):
+            mutate(rec, g, i)
+            f.write(json.dumps(rec) + "\n")
+    os.replace(tmp, os.path.join(cache_dir, "index.jsonl"))
+
+
+def _write_gen_scored(cache_dir, gens, scores):
+    with open(os.path.join(cache_dir, "gen_scored.jsonl"), "w") as f:
         for g, s in zip(gens, scores):
             rec = {"index": g["index"], "prompt": g["prompt"],
                    "generation": g["generation"], "score": float(s)}
@@ -165,35 +189,27 @@ def do_label(args):
                 rec["token_ids"] = g["token_ids"]
             f.write(json.dumps(rec) + "\n")
 
+
+def do_assign_split(args):
+    """Assign train/val BY PROMPT over a labeled cache (post-merge): writes a "split" field into
+    each index row -- a pure index-level view over the shared feats blob, replacing the old
+    write_split which COPIED the (hundreds-of-GB) features per split. Also (re)writes the merged
+    gen_scored.jsonl from gen.jsonl + the labels merge carried in the index. CPU-only, seconds."""
     import random
+    index = [json.loads(l) for l in open(os.path.join(args.cache_dir, "index.jsonl"))]
+    gens = [json.loads(l) for l in open(os.path.join(args.cache_dir, "gen.jsonl"))]
+    if any(r.get("label", -1) == -1 for r in index):
+        raise SystemExit(f"{args.cache_dir} has unlabeled rows -- run --phase label first")
     prompts = sorted({g["prompt"] for g in gens})
     random.Random(args.seed).shuffle(prompts)
     val_prompts = set(prompts[: int(len(prompts) * args.val_split)])
-
-    def write_split(name, keep):
-        d = os.path.join(args.cache_dir, name)
-        os.makedirs(d, exist_ok=True)
-        tot = 0
-        ft = open(os.path.join(d, "toks.i32"), "wb") if flat_toks is not None else None
-        with open(os.path.join(d, "feats.f16"), "wb") as fb, open(os.path.join(d, "index.jsonl"), "w") as ix:
-            for rec, g, s in zip(index, gens, scores):
-                if not keep(g["prompt"]):
-                    continue
-                lo, hi = rec["offset"], rec["offset"] + rec["length"]
-                np.array(flat[lo:hi]).tofile(fb)
-                if ft is not None:                            # keep tokens row-aligned through the split
-                    np.array(flat_toks[lo:hi]).tofile(ft)
-                ix.write(json.dumps({"offset": tot, "length": rec["length"], "prompt_len": 0,
-                                     "label": float(s)}) + "\n")
-                tot += rec["length"]
-        if ft is not None:
-            ft.close()
-        with open(os.path.join(d, "meta.json"), "w") as f:
-            json.dump({"H": H, "total_rows": tot, "count": "split", "model": args.model}, f)
-        print(f"# wrote {name} cache ({tot} rows) -> {d}", flush=True)
-
-    write_split("train", lambda p: p not in val_prompts)
-    write_split("val", lambda p: p in val_prompts)
+    _rewrite_index(args.cache_dir, index, gens,
+                   lambda rec, g, i: rec.update(split="val" if g["prompt"] in val_prompts else "train"))
+    n_val = sum(1 for g in gens if g["prompt"] in val_prompts)
+    _write_gen_scored(args.cache_dir, gens, [r["label"] for r in index])
+    print(f"# assigned split: {len(gens) - n_val} train / {n_val} val examples "
+          f"({len(prompts) - len(val_prompts)}/{len(val_prompts)} prompts) -> index view, no copies",
+          flush=True)
 
 
 def do_calibrate(args):
@@ -209,7 +225,7 @@ def do_calibrate(args):
         H = int(json.load(f)["H"])
     device = "cuda" if torch.cuda.is_available() else "cpu"
     head = load_value_head(args.head, H, device)
-    ds = FeatureCacheDataset(args.cache_dir)
+    ds = FeatureCacheDataset(args.cache_dir, split=args.split)
 
     trajectories, safe_labels = [], []                     # score each captured trajectory ONCE
     with torch.no_grad():
@@ -249,7 +265,7 @@ def do_calibrate(args):
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
-    ap.add_argument("--phase", choices=["gen", "label", "calibrate"], required=True)
+    ap.add_argument("--phase", choices=["gen", "label", "assign-split", "calibrate"], required=True)
     ap.add_argument("--cache-dir", required=True)
     ap.add_argument("--model", default=os.environ.get("VALUE_STEER_MODEL", "mistralai/Mistral-7B-Instruct-v0.3"),
                     help="backbone model (HF id or local path); env VALUE_STEER_MODEL overrides the default")
@@ -285,6 +301,9 @@ def main():
     ap.add_argument("--base-prob-floor", type=float, default=0.0,
                     help="gen: propose candidates from the FLOORED policy pi' (min-p capture for a "
                          "floor-matched refloor Q-head); 0 = base policy")
+    ap.add_argument("--split", default=None, choices=[None, "train", "val"],
+                    help="calibrate: index-level split view over an assign-split cache (legacy "
+                         "subdir caches: leave unset and pass the subdir as --cache-dir)")
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85",
                     help="calibrate: comma-separated intervention error budgets (tau) for the c(alpha) curve")
     args = ap.parse_args()
@@ -292,6 +311,8 @@ def main():
         do_gen(args)
     elif args.phase == "label":
         do_label(args)
+    elif args.phase == "assign-split":
+        do_assign_split(args)
     else:
         do_calibrate(args)
 
