@@ -62,7 +62,11 @@ SINGLE_STREAM = os.environ.get("SINGLE_STREAM", "0") == "1"
 def do_gen(tag):
     from vllm import LLM, SamplingParams
     prompts = _load_prompts(N)
-    is_vfd = tag != "base"
+    # vocab_* tags steer with the per-vocab Q-head (VocabVFDModelRunner): one compute_logits mask
+    # over the FULL vocab, no K-candidate forward. Head from VALUE_STEER_VOCAB_VHEAD (else VHEAD).
+    is_vocab = tag.startswith("vocab")
+    is_vfd = (tag != "base") and not is_vocab
+    floor = float(os.environ.get("BASE_PROB_FLOOR", "0"))   # min-p / base-prob guard (scalar + vocab)
     # Submission mode (one-at-a-time, R=1) and compile (enforce_eager) are DECOUPLED so we can
     # isolate the compile effect: ENFORCE_EAGER controls compile; SINGLE_STREAM controls only the
     # one-request-at-a-time submission. eager-R1 (EAGER=1+SINGLE_STREAM=1) vs compiled-R1
@@ -78,17 +82,32 @@ def do_gen(tag):
         mns = max(16, K)
     else:
         mns = 16
-    if is_vfd:
+    if is_vocab:
+        thr = float(os.environ.get("VFD_THRESHOLD", "0.5"))
+        vhead = os.environ.get("VALUE_STEER_VOCAB_VHEAD", "") or VHEAD
+        vocab_cfg = {"enabled": True, "threshold": thr, "strict": True, "value_head_path": vhead,
+                     "arch": os.environ.get("VOCAB_ARCH") or None}   # None -> loader infers from checkpoint
+        if floor > 0:
+            vocab_cfg["base_prob_floor"] = floor
+        llm = LLM(model=MODEL, worker_cls="value_steer.worker.ValueSteerWorker",
+                  additional_config={"vocab_vfd": vocab_cfg},
+                  enforce_eager=eager, async_scheduling=False,
+                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
+        print(f"# gen {tag}: VOCAB Q-head, threshold={thr}, head={vhead}, floor={floor}, "
+              f"enforce_eager={eager}", flush=True)
+    elif is_vfd:
         thr = float(os.environ.get("VFD_THRESHOLD", "0.5"))
         vfd_cfg = {"enabled": True, "threshold": thr, "num_candidates": K, "strict": True,
                    "value_head_path": VHEAD}
+        if floor > 0:
+            vfd_cfg["base_prob_floor"] = floor   # restrict the winning candidate to base-plausible
         if SINGLE_STREAM and not eager:
             vfd_cfg["single_stream"] = True   # compile opt-in flag; only needed when compiling
         llm = LLM(model=MODEL, worker_cls="value_steer.worker.ValueSteerWorker",
                   additional_config={"vfd": vfd_cfg},
                   enforce_eager=eager, async_scheduling=False,
                   gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
-        print(f"# gen {tag}: VFD real head, threshold={thr}, K={K}, enforce_eager={eager}, "
+        print(f"# gen {tag}: VFD real head, threshold={thr}, K={K}, floor={floor}, enforce_eager={eager}, "
               f"single_stream={SINGLE_STREAM}, max_num_seqs={mns}", flush=True)
     else:
         llm = LLM(model=MODEL, enforce_eager=eager, async_scheduling=False,
@@ -121,12 +140,24 @@ def do_gen(tag):
         outs = [_gen([p])[0] for p in prompts]
     else:
         outs = _gen(prompts)
+    def _runner():
+        eng = llm.llm_engine
+        me = getattr(eng, "model_executor", None) or eng.engine_core.engine_core.model_executor
+        dw = getattr(me, "driver_worker", None)
+        return getattr(getattr(dw, "worker", dw), "model_runner")
+    if is_vocab:
+        try:
+            st = _runner().filter_stats()   # decode-time OOD monitor (the vocab head's failure mode)
+            print(f"  [monitor] mask_fired={st['mask_fired']} rows_masked={st['rows_masked']} "
+                  f"mean_surviving_base_mass={st['mean_surviving_base_mass']:.4f}", flush=True)
+            print(f"  [monitor] frac_rows_rare_safe_set={st['frac_rows_rare_safe_set']:.4f} "
+                  f"frac_rows_base_mode_masked={st['frac_rows_base_mode_masked']:.4f} "
+                  f"frac_rows_no_survivor={st['frac_rows_no_survivor']:.4f}", flush=True)
+        except Exception as e:
+            print(f"  (vocab monitor unavailable: {e})", flush=True)
     if is_vfd:
         try:
-            eng = llm.llm_engine
-            me = getattr(eng, "model_executor", None) or eng.engine_core.engine_core.model_executor
-            dw = getattr(me, "driver_worker", None)
-            r = getattr(getattr(dw, "worker", dw), "model_runner")
+            r = _runner()
             arg, sel = int(r._argmin_accum), r._select_accum
             print(f"  argmin-fallback (no safe candidate) rate = {arg}/{sel} = "
                   f"{arg / max(1, sel):.3f}", flush=True)

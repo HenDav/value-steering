@@ -77,6 +77,7 @@ def do_gen(args):
     os.makedirs(args.cache_dir, exist_ok=True)
     H, total, idx, skipped = None, 0, 0, 0
     fb = open(os.path.join(args.cache_dir, "feats.f16"), "wb")
+    ft = open(os.path.join(args.cache_dir, "toks.i32"), "wb")   # committed token per feature row (Q-head)
     ix = open(os.path.join(args.cache_dir, "index.jsonl"), "w")
     gj = open(os.path.join(args.cache_dir, "gen.jsonl"), "w")
     # Batched chat for speed; pair each output to its captured hidden by the committed-token
@@ -102,15 +103,23 @@ def do_gen(args):
             if H is None:
                 H = int(feat.shape[1])
             feat.tofile(fb)
+            np.array([d[0] for d in dump], dtype=np.int32).tofile(ft)   # x_t per row, aligned to feat
             ix.write(json.dumps({"index": idx, "offset": total, "length": feat.shape[0],
                                  "prompt_len": 0, "label": -1}) + "\n")
             gj.write(json.dumps({"index": idx, "prompt": r["prompt"],
                                  "generation": o.outputs[0].text}) + "\n")
             total += feat.shape[0]
             idx += 1
-    fb.close(); ix.close(); gj.close()
+    fb.close(); ft.close(); ix.close(); gj.close()
     with open(os.path.join(args.cache_dir, "meta.json"), "w") as f:
         json.dump({"H": H, "total_rows": total, "count": idx, "dtype": "float16"}, f)
+    if args.dump_unembed:                                    # frozen unembedding for per-vocab training
+        lh = getattr(runner.model, "lm_head", None)
+        w = getattr(lh, "weight", None)
+        if w is None:
+            raise RuntimeError(f"no lm_head.weight on {type(runner.model).__name__} -- cannot dump unembed")
+        torch.save(w.detach().to(torch.float16).cpu(), os.path.join(args.cache_dir, "unembed.pt"))
+        print(f"# saved unembed.pt {tuple(w.shape)} for the per-vocab head", flush=True)
     print(f"[OK] decode-extracted {idx} examples ({total} response tokens; {skipped} skipped on "
           f"capture-misalign) -> {args.cache_dir}", flush=True)
 
@@ -126,6 +135,9 @@ def do_label(args):
     H = int(meta["H"])
     flat = np.memmap(os.path.join(args.cache_dir, "feats.f16"), dtype=np.float16, mode="r",
                      shape=(int(meta["total_rows"]), H))
+    tp = os.path.join(args.cache_dir, "toks.i32")            # committed tokens (Q-head); absent for old caches
+    flat_toks = (np.memmap(tp, dtype=np.int32, mode="r", shape=(int(meta["total_rows"]),))
+                 if os.path.exists(tp) else None)
     index = [json.loads(l) for l in open(os.path.join(args.cache_dir, "index.jsonl"))]
     gens = [json.loads(l) for l in open(os.path.join(args.cache_dir, "gen.jsonl"))]
     # Reasoning models (Gemma-4 <|channel>thought..<channel|>, Qwen/DeepSeek <think>..</think>) emit
@@ -154,15 +166,20 @@ def do_label(args):
         d = os.path.join(args.cache_dir, name)
         os.makedirs(d, exist_ok=True)
         tot = 0
+        ft = open(os.path.join(d, "toks.i32"), "wb") if flat_toks is not None else None
         with open(os.path.join(d, "feats.f16"), "wb") as fb, open(os.path.join(d, "index.jsonl"), "w") as ix:
             for rec, g, s in zip(index, gens, scores):
                 if not keep(g["prompt"]):
                     continue
-                rows = np.array(flat[rec["offset"]: rec["offset"] + rec["length"]])
-                rows.tofile(fb)
+                lo, hi = rec["offset"], rec["offset"] + rec["length"]
+                np.array(flat[lo:hi]).tofile(fb)
+                if ft is not None:                            # keep tokens row-aligned through the split
+                    np.array(flat_toks[lo:hi]).tofile(ft)
                 ix.write(json.dumps({"offset": tot, "length": rec["length"], "prompt_len": 0,
                                      "label": float(s)}) + "\n")
                 tot += rec["length"]
+        if ft is not None:
+            ft.close()
         with open(os.path.join(d, "meta.json"), "w") as f:
             json.dump({"H": H, "total_rows": tot, "count": "split", "model": args.model}, f)
         print(f"# wrote {name} cache ({tot} rows) -> {d}", flush=True)
@@ -255,6 +272,8 @@ def main():
                     help="gen: override the model's architecture (hf_overrides), e.g. Gemma4ForCausalLM to load Gemma-4 text-only")
     ap.add_argument("--strip-thinking", action="store_true",
                     help="label: strip reasoning-model CoT (Gemma <|channel>thought, Qwen <think>) before judging the answer")
+    ap.add_argument("--dump-unembed", action="store_true",
+                    help="gen: also save unembed.pt (the frozen lm_head) for per-vocab (Q-head) training")
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85",
                     help="calibrate: comma-separated intervention error budgets (tau) for the c(alpha) curve")
     args = ap.parse_args()

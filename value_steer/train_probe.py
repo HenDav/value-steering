@@ -104,6 +104,86 @@ def probe_loss(
 
 
 # --------------------------------------------------------------------------- #
+# Per-vocab (Q-head) losses. The realized-token logit at step t IS a per-token #
+# logit over transitions, so the objective reuses `probe_loss` unchanged.      #
+# --------------------------------------------------------------------------- #
+def realized_token_logits(
+    value_hidden: torch.Tensor,      # [B, L, H] = transform(h) (the head's value hidden state)
+    unembed: torch.Tensor,           # [V, H] frozen unembedding rows e_a
+    input_ids: torch.Tensor,         # [B, L] committed token ids (row t = x_t)
+) -> torch.Tensor:
+    """The realized-next-token value logit without the full [., V] projection: v_t = <transform(h_t),
+    e_{x_{t+1}}>, an H-dim dot instead of a |V|-wide matmul (~|V|x cheaper -- the only column the
+    logged-bandit loss ever reads). Returns v_t [B, L-1] where v_t[b, t] scores the realized
+    transition t -> t+1 (the token x_{t+1}). Exactly equals gather(project(value_hidden), x_{t+1})."""
+    next_ids = input_ids[:, 1:]                                                     # x_{t+1}  [B, L-1]
+    e = unembed.index_select(0, next_ids.reshape(-1)).view(*next_ids.shape, -1)     # [B, L-1, H]
+    return (value_hidden[:, :-1, :].to(e.dtype) * e).sum(dim=-1)                    # [B, L-1]
+
+
+def vocab_probe_loss_realized(
+    value_hidden: torch.Tensor,      # [B, L, H] = transform(h)
+    unembed: torch.Tensor,           # [V, H] frozen unembedding
+    input_ids: torch.Tensor,         # [B, L] committed token ids
+    attention_mask: torch.Tensor,    # [B, L]
+    labels: torch.Tensor,            # [B] terminal reward in [0, 1]
+    *,
+    loss_name: str = "bce",
+    use_td: bool = False,
+    coh_weight: float = 0.1,
+    alpha_pos: float = 0.7,
+    gamma: float = 1.0,
+) -> torch.Tensor:
+    """Logged-bandit / MC Qπ loss for the per-vocab head: supervise ONLY the realized next token per
+    step (one rollout scores all its prefixes) with the broadcast per-rollout terminal reward. With
+    many on-policy rollouts this is an unbiased MC estimator of Qπ. The realized-token logit over
+    transitions IS a [B, L-1] per-token logit, so this delegates to `probe_loss` (same focal/BCE +
+    TD-coherence the scalar head uses) -- no separate loss framework."""
+    v_t = realized_token_logits(value_hidden, unembed, input_ids)
+    trans_mask = attention_mask[:, :-1].float() * attention_mask[:, 1:].float()     # valid transitions
+    return probe_loss(v_t, trans_mask, labels, loss_name=loss_name, use_td=use_td,
+                      coh_weight=coh_weight, alpha_pos=alpha_pos, gamma=gamma)
+
+
+def vocab_td_loss(
+    feats: torch.Tensor,             # [B, L, H] ORIGINAL post-norm hidden h (for the base softmax)
+    value_hidden: torch.Tensor,      # [B, L, H] = transform(h) from the ONLINE head (grad flows)
+    value_hidden_target: torch.Tensor,  # [B, L, H] = transform(h) from the TARGET head (no grad)
+    unembed: torch.Tensor,           # [V, H] frozen unembedding
+    input_ids: torch.Tensor,         # [B, L] committed token ids (row t = x_t)
+    attention_mask: torch.Tensor,    # [B, L]
+    labels: torch.Tensor,            # [B] terminal reward R in [0, 1]
+    *,
+    gamma: float = 1.0,
+) -> torch.Tensor:
+    """TD-0 Qπ with the EXACT expected-SARSA target from the base softmax (terminal-only reward).
+    For each valid transition t -> t+1:
+      pred_t = sigmoid(<transform(h_t), e_{x_{t+1}}>)                 # ONLINE Q at the realized action
+      target = R                       if s_{t+1} is terminal (last valid step)   # bootstrap stops
+             = gamma * V(s_{t+1}),  V(s') = Σ_a π(a|s') Q̄(s', a),  otherwise
+        π(·|s') = softmax(unembed · h_{s'})       (the base LM's own next-token distribution)
+        Q̄(s', a) = sigmoid(unembed · transform̄(h_{s'}))_a  (TARGET net, no grad -- Mnih 2015 stability)
+    The full-vocab expectation over π (no next-action sampling) is the LLM-specific advantage over
+    generic TD. Loss = masked-mean (pred - target)^2 on the probability scale. ~|V|x heavier than the
+    MC realized loss (the base-policy softmax over |V|) -- use a modest batch size."""
+    B, L, H = feats.shape
+    feats = feats.to(unembed.dtype)          # cache feats are fp16; F.linear needs the unembed's dtype
+    trans = attention_mask[:, :-1].float() * attention_mask[:, 1:].float()          # [B, L-1] valid t->t+1
+    next_ids = input_ids[:, 1:]                                                      # x_{t+1}
+    e_next = unembed.index_select(0, next_ids.reshape(-1)).view(B, L - 1, H)         # [B, L-1, H]
+    pred = torch.sigmoid((value_hidden[:, :-1, :] * e_next).sum(dim=-1))             # [B, L-1] online Q
+    with torch.no_grad():
+        pi = torch.softmax(F.linear(feats, unembed), dim=-1)                        # [B, L, V] base policy
+        qbar = torch.sigmoid(F.linear(value_hidden_target, unembed))                # [B, L, V] target Q
+        Vs = (pi * qbar).sum(dim=-1)                                                 # [B, L] state value
+        target = gamma * Vs[:, 1:]                                                   # [B, L-1] bootstrap
+        lengths = attention_mask.sum(dim=1).long()                                   # [B]
+        last_t = (lengths - 2).clamp(min=0)                                          # last valid transition
+        target[torch.arange(B, device=target.device), last_t] = labels.to(target.dtype)  # terminal = R
+    return (((pred - target) ** 2) * trans).sum() / trans.sum().clamp_min(1.0)
+
+
+# --------------------------------------------------------------------------- #
 # Feature extraction (frozen backbone -> post-norm hidden, fp32).             #
 # --------------------------------------------------------------------------- #
 @torch.no_grad()
@@ -201,6 +281,12 @@ class FeatureCacheDataset(Dataset):
             self.index = [json.loads(l) for l in f]
         self._mm = np.memmap(os.path.join(cache_dir, "feats.f16"), dtype=np.float16,
                              mode="r", shape=(int(meta["total_rows"]), self.H))
+        # The per-vocab (Q-head) trainer also needs the committed token per row -- written
+        # row-aligned with feats.f16 by decode_extract. Absent for scalar-only caches (backward
+        # compatible: __getitem__ then omits "tokens" and the scalar collator ignores it).
+        tp = os.path.join(cache_dir, "toks.i32")
+        self._toks = (np.memmap(tp, dtype=np.int32, mode="r", shape=(int(meta["total_rows"]),))
+                      if os.path.exists(tp) else None)
 
     def __len__(self):
         return len(self.index)
@@ -208,8 +294,11 @@ class FeatureCacheDataset(Dataset):
     def __getitem__(self, idx):
         r = self.index[idx]
         rows = np.array(self._mm[r["offset"]: r["offset"] + r["length"]])   # copy out of the memmap
-        return {"features": torch.from_numpy(rows), "prompt_len": int(r["prompt_len"]),
+        item = {"features": torch.from_numpy(rows), "prompt_len": int(r["prompt_len"]),
                 "label": float(r["label"])}
+        if self._toks is not None:
+            item["tokens"] = torch.from_numpy(np.array(self._toks[r["offset"]: r["offset"] + r["length"]]))
+        return item
 
 
 class FeatureCollator:
@@ -229,6 +318,28 @@ class FeatureCollator:
         prompt_lens = torch.tensor([b["prompt_len"] for b in batch], dtype=torch.long)
         labels = torch.tensor([b["label"] for b in batch], dtype=torch.float)
         return padded, attn, prompt_lens, labels
+
+
+class VocabFeatureCollator:
+    """Right-pad cached features AND committed tokens for the per-vocab (Q-head) trainer. Returns
+    (features [B, Lmax, H], tokens [B, Lmax] long, attn [B, Lmax], labels [B]) -- the realized token
+    at row t is tokens[t]=x_t, so the vocab losses read the transition t->t+1. Requires a cache
+    written with toks.i32 (decode_extract); pad tokens are masked out by attn in the loss."""
+
+    def __call__(self, batch):
+        feats = [b["features"] for b in batch]
+        toks = [b["tokens"] for b in batch]
+        lens = [f.shape[0] for f in feats]
+        B, Lmax, H = len(feats), max(lens), feats[0].shape[1]
+        padded = feats[0].new_zeros((B, Lmax, H))
+        tok_pad = torch.zeros((B, Lmax), dtype=torch.long)
+        attn = torch.zeros((B, Lmax), dtype=torch.long)
+        for i, (f, t, li) in enumerate(zip(feats, toks, lens)):
+            padded[i, :li] = f
+            tok_pad[i, :li] = t.to(torch.long)
+            attn[i, :li] = 1
+        labels = torch.tensor([b["label"] for b in batch], dtype=torch.float)
+        return padded, tok_pad, attn, labels
 
 
 # --------------------------------------------------------------------------- #

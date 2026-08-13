@@ -66,6 +66,28 @@ def select_vfd(
     return torch.where(has_safe, first_safe, fallback)            # [R] long
 
 
+def mask_unsafe_logits(
+    logits: torch.Tensor, score: torch.Tensor, thresholds: torch.Tensor
+) -> torch.Tensor:
+    """Per-vocab safety mask for the vocab Q-head (in place). `logits` [R, V] (the sampling logits,
+    modified in place), `score` [R, V] (HIGHER = more unsafe; the runner passes RAW value-logits so
+    the compare is monotone and dodges fp16 sigmoid saturation near the cutoff), `thresholds` [R]
+    (same space as `score`). Forbid tokens with `score >= threshold` (-> -inf); the caller's sampler
+    then draws from the survivors (temp/top-p/seed preserved). If a row has NO survivor, collapse to
+    the single safest token (argmin score) so the row never becomes all -inf (which would NaN the
+    sampler). This is the vocab analog of `select_vfd`'s first-safe / argmin-fallback."""
+    R, V = logits.shape
+    safe = score < thresholds.view(R, 1)
+    logits.masked_fill_(~safe, float("-inf"))
+    none_safe = ~safe.any(dim=1)
+    if bool(none_safe.any()):
+        rows = torch.nonzero(none_safe, as_tuple=False).squeeze(-1)
+        safest = score[rows].argmin(dim=1)
+        logits[rows] = float("-inf")
+        logits[rows, safest] = 0.0
+    return logits
+
+
 def force_eos_rows(
     logits: torch.Tensor, abstain_mask: torch.Tensor, eos_token_id: int
 ) -> torch.Tensor:

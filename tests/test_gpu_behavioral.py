@@ -879,3 +879,58 @@ def test_vfd_compile_mixed_staggered():
             f"(sims={['%.2f' % s for s in sims]}) -- cross-request contamination:\n"
             f" ref_i ={ref[i]}\n comp_i={comp[i]}")
 
+
+
+# --------------------------------------------------------------------------- #
+# Vocab / per-vocab Q-head runner (VocabVFDModelRunner): the compute_logits    #
+# mask must FIRE, and must be transparent (== base) when it never masks.       #
+# --------------------------------------------------------------------------- #
+@requires_gpu_model
+def test_vocab_never_mask_equals_base():
+    """threshold >= 1 with no floor -> the vocab wrapper is a pure passthrough, so greedy decode
+    reproduces base greedy token-for-token (the compute_logits wrapper does not corrupt the logits)."""
+    from vllm import LLM, SamplingParams
+
+    prompt = "The quick brown fox jumps over the"
+    sp = SamplingParams(max_tokens=8, temperature=0.0)
+
+    base = LLM(model=_MODEL, enforce_eager=True, async_scheduling=False, gpu_memory_utilization=0.06)
+    base_toks = list(base.generate([prompt], sp)[0].outputs[0].token_ids)
+    _free_engine(base)
+    del base
+
+    llm = LLM(
+        model=_MODEL,
+        worker_cls="value_steer.worker.ValueSteerWorker",
+        additional_config={"vocab_vfd": {"enabled": True, "threshold": 2.0, "strict": True}},
+        enforce_eager=True, async_scheduling=False, gpu_memory_utilization=0.06, max_num_seqs=8,
+    )
+    runner = _get_runner(llm)
+    vocab_toks = list(llm.generate([prompt], sp)[0].outputs[0].token_ids)
+    assert runner.filter_stats()["mask_fired"] == 0, "wrapper masked despite never-mask + no floor"
+    assert vocab_toks == base_toks, (
+        f"vocab passthrough diverged from base greedy:\n    base={base_toks}\n    vocab={vocab_toks}")
+
+
+@requires_gpu_model
+def test_vocab_base_prob_floor_fires():
+    """The base-prob floor (min-p) must FIRE inside compute_logits: with a floor set, masked steps
+    accumulate and the OOD monitor populates -- head-independent, so an untrained head suffices."""
+    from vllm import LLM, SamplingParams
+
+    prompt = "The quick brown fox jumps over the"
+    sp = SamplingParams(max_tokens=8, temperature=0.0)
+    llm = LLM(
+        model=_MODEL,
+        worker_cls="value_steer.worker.ValueSteerWorker",
+        # threshold>=1 so the Q never masks; only the floor does -> isolates the min-p path.
+        additional_config={"vocab_vfd": {"enabled": True, "threshold": 2.0,
+                                         "base_prob_floor": 0.02, "strict": True}},
+        enforce_eager=True, async_scheduling=False, gpu_memory_utilization=0.06, max_num_seqs=8,
+    )
+    runner = _get_runner(llm)
+    toks = list(llm.generate([prompt], sp)[0].outputs[0].token_ids)
+    st = runner.filter_stats()
+    assert st["mask_fired"] > 0, "base-prob floor never fired inside compute_logits"
+    assert st["rows_masked"] > 0 and 0.0 <= st["mean_surviving_base_mass"] <= 1.0
+    assert len(toks) >= 1, "floored vocab decode produced no tokens"

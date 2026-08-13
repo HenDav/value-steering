@@ -45,11 +45,12 @@ class ValueSteerWorker(Worker):
         cfg = self.vllm_config.additional_config or {}
         want_abstain = _wants(cfg, "abstain")
         want_vfd = _wants(cfg, "vfd")
-        if want_abstain and want_vfd:
+        want_vocab_vfd = _wants(cfg, "vocab_vfd")
+        if sum([want_abstain, want_vfd, want_vocab_vfd]) > 1:
             raise ValueError(
-                "Enable only one of {abstain, vfd} -- they are separate decode modes."
+                "Enable only one of {abstain, vfd, vocab_vfd} -- they are separate decode modes."
             )
-        if want_abstain or want_vfd:
+        if want_abstain or want_vfd or want_vocab_vfd:
             from .versions import warn_if_unvalidated
             warn_if_unvalidated()   # serve-time RuntimeWarning if vLLM is untested
         if want_abstain:
@@ -58,4 +59,7 @@ class ValueSteerWorker(Worker):
         elif want_vfd:
             from .vfd_model_runner import VFDModelRunner
             self.model_runner = VFDModelRunner(self.vllm_config, self.device)
+        elif want_vocab_vfd:
+            from .vocab_vfd_model_runner import VocabVFDModelRunner
+            self.model_runner = VocabVFDModelRunner(self.vllm_config, self.device)
         # else: leave the stock runner in place (no steering).

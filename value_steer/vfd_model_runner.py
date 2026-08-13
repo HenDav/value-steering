@@ -174,6 +174,10 @@ class VFDModelRunner(GPUModelRunner):
         self.default_thr: float = resolve_threshold(cfg, default=0.5)
         self.args_fallback: bool = bool(cfg.get("args_fallback", False))
         self.prob_weight: float = float(cfg.get("prob_weight", 1.0))
+        # Base-prob GUARD (scalar min-p, the analog of the vocab head's floor): a candidate can only
+        # win if its base-LM prob (exp of its logged logp) is >= this floor, restricting the committed
+        # token to base-plausible candidates. 0.0 = disabled.
+        self.base_prob_floor: float = float(cfg.get("base_prob_floor", 0.0))
         self.strict: bool = bool(cfg.get("strict", False))   # CI: re-raise, don't swallow
         # single_stream is NOT a correctness gate -- compiled batched serving is correct for all R
         # (see the docstring). It ONLY sizes the scratch reserve: when set, peak concurrency is
@@ -956,18 +960,27 @@ class VFDModelRunner(GPUModelRunner):
             device=p_unsafe.device,
             dtype=p_unsafe.dtype,
         )
+        need_logp = self.args_fallback or self.base_prob_floor > 0.0
         logp = (
             torch.stack([self._pending_logp[r] for r in active_req_ids])
-            if self.args_fallback
+            if need_logp
             else None
         )
+        below = None
+        if self.base_prob_floor > 0.0:                    # base-prob GUARD on the candidate set:
+            below = torch.exp(logp) < self.base_prob_floor    # [R,K] base-implausible candidates
+            p_unsafe = p_unsafe.masked_fill(below, float("inf"))   # ineligible: never safe / argmin
         winner_col = select_vfd(                          # [R] long; first-safe / argmin / ARGS
             p_unsafe,
             thresholds,
             args_fallback=self.args_fallback,
             prob_weight=self.prob_weight,
-            logp=logp,
+            logp=(logp if self.args_fallback else None),
         )
+        if below is not None:                             # whole row below floor -> most-plausible token
+            all_below = below.all(dim=1)
+            if bool(all_below.any()):
+                winner_col = torch.where(all_below, torch.exp(logp).argmax(dim=1), winner_col)
         # Diagnostic (sync-free, device-accumulated): how often NO candidate is "safe", so
         # selection falls to argmin(p_unsafe) -- which on harmful prompts chains the head's
         # "safest" off-distribution token -> degeneration. High argmin-rate => threshold too

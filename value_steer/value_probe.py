@@ -109,3 +109,93 @@ def request_threshold(sampling_params, key: str, default: float) -> float:
     sampling_params may be None (CachedRequestState.sampling_params is | None)."""
     ea = getattr(sampling_params, "extra_args", None) or {}
     return float(ea.get(key, default))
+
+
+# --------------------------------------------------------------------------- #
+# Per-vocabulary Q-head: score EVERY next token from one post-norm hidden.    #
+# --------------------------------------------------------------------------- #
+class VocabValueHead(nn.Module):
+    """Per-vocab Q̂(s, a) = eₐᵀ · transform(h_s): scores every next token from ONE post-norm hidden
+    by projecting a trained hidden->hidden transform through the model's FROZEN unembedding (the
+    shared `lm_head`). No K-candidate forward -- one extra lm_head matmul scores all of |V|.
+
+    Two transforms, both keeping the `.net` (H->H) convention of `ValueHead` so the checkpoint
+    schema (`save_probe_checkpoint`), loaders, and `train_probe` loop are reused unchanged:
+
+      * arch="mlp"      -- the `ValueHead` MLP widened to an H-wide output
+                           (Linear->Tanh->Linear->ReLU->Linear(H)); the prior-art vocab head.
+      * arch="bilinear" -- low-rank M = A Bᵀ (rank r) or full H×H, ZERO-init so Q̂ ≡ 0 at start
+                           (P(unsafe)=0.5 everywhere) with gradients still flowing through the zero
+                           factor -- a neutral probe start (the residual-free analog of the MLP).
+
+    Parameter count is INDEPENDENT of |V| (H² full, 2·H·r low-rank, or the MLP's 3·H²): the base
+    forward is untouched, so π -- and hence the Qπ estimand -- is preserved. The unembedding is the
+    LIVE model's, supplied as `project` at call time (never saved). fp32 to match the feature
+    contract; polarity matches `ValueHead` (the logit is P(undesirable))."""
+
+    def __init__(self, hidden_size: int, arch: str = "bilinear", rank: int | None = None):
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.arch = arch
+        self.rank = None if rank is None else int(rank)
+        if arch == "mlp":
+            # Mirrors ValueHead.net but with an H-wide final layer (per-vocab, not scalar).
+            self.net = nn.Sequential(
+                nn.Linear(hidden_size, hidden_size),
+                nn.Tanh(),
+                nn.Linear(hidden_size, hidden_size),
+                nn.ReLU(),
+                nn.Linear(hidden_size, hidden_size),
+            ).to(torch.float32)
+        elif arch == "bilinear":
+            if self.rank is None:                       # full M: one H->H linear, M = 0 at start
+                self.net = nn.Sequential(nn.Linear(hidden_size, hidden_size, bias=False)).to(torch.float32)
+                nn.init.zeros_(self.net[0].weight)
+            else:                                       # M = A Bᵀ: Bᵀ (H->r) then A (r->H); zero-init A
+                self.net = nn.Sequential(               # so M = 0 at start while dL/dA != 0 moves A first
+                    nn.Linear(hidden_size, self.rank, bias=False),
+                    nn.Linear(self.rank, hidden_size, bias=False),
+                ).to(torch.float32)
+                nn.init.normal_(self.net[0].weight, std=1.0 / (hidden_size ** 0.5))
+                nn.init.zeros_(self.net[1].weight)
+        else:
+            raise ValueError(f"unknown vocab head arch {arch!r} (expected 'mlp' or 'bilinear')")
+
+    def value_hidden(self, h: torch.Tensor) -> torch.Tensor:
+        """[..., H] -> [..., H] the value hidden state transform(h) (fp32, matching training)."""
+        return self.net(h.to(torch.float32))
+
+    def value_logits(self, h: torch.Tensor, project) -> torch.Tensor:
+        """[..., H] -> [..., V]. `project` = the FROZEN unembedding (model.lm_head under HF training,
+        self.model.compute_logits under vLLM inference). Row a = eₐᵀ transform(h)."""
+        return project(self.value_hidden(h))
+
+    def p(self, h: torch.Tensor, project) -> torch.Tensor:
+        """Per-token, per-vocab P(undesirable) in (0, 1)."""
+        return torch.sigmoid(self.value_logits(h, project))
+
+
+def _vocab_arch_from_state(state: dict) -> tuple[str, int | None]:
+    """Infer (arch, rank) from a saved `.net` state dict so checkpoints are self-describing:
+    an MLP carries biases ('0.bias'); a low-rank bilinear has two weightless layers ('1.weight',
+    rank = rows of '0.weight'); a full bilinear is a single weightless H->H map."""
+    if "0.bias" in state:
+        return "mlp", None
+    if "1.weight" in state:
+        return "bilinear", int(state["0.weight"].shape[0])   # Bᵀ maps H -> r, so rows = r
+    return "bilinear", None
+
+
+def load_vocab_value_head(path: str, hidden_size: int, device=None, arch: str | None = None) -> VocabValueHead:
+    """Build a `VocabValueHead` and strict-load its `.net` checkpoint. arch/rank are inferred from
+    the checkpoint shapes (override with `arch` if a sidecar recorded it); the unembedding is the
+    live model's, supplied as `project` at call time, so it is never saved/loaded here."""
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    state = torch.load(path, map_location=device)
+    inferred_arch, rank = _vocab_arch_from_state(state)
+    head = VocabValueHead(hidden_size, arch=arch or inferred_arch, rank=rank).to(device)
+    head.net.load_state_dict(state)
+    head.eval()
+    head.requires_grad_(False)
+    return head
