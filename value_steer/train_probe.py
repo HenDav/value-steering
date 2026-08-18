@@ -145,6 +145,60 @@ def vocab_probe_loss_realized(
                       coh_weight=coh_weight, alpha_pos=alpha_pos, gamma=gamma)
 
 
+def lambda_return_targets(boot, labels, trans_mask, lam, gamma=1.0):
+    """Per-transition lambda-return targets for a TERMINAL-reward-only trajectory (forward view).
+
+    `boot[b,t]` = bootstrap value of the state reached by transition t, in PROBABILITY space (from a
+    target net); `labels[b]` = terminal reward R in [0,1]; `trans_mask[b,t]` = 1 for a valid t->t+1.
+
+        G_t = R                                   at the terminal transition
+        G_t = gamma * [ (1-lam) * boot_t + lam * G_{t+1} ]   otherwise
+
+    Because trajectories here are complete and rewards terminal-only, this forward view is exact and
+    equals eligibility traces for a batch update -- no traces to carry. The two ends of the family:
+      lam = 1  ->  G_t = R for every t          == Monte-Carlo == the shipped objective
+      lam = 0  ->  G_t = gamma * boot_t         == one-step TD(0)
+    Returns G [B, T] in probability space, aligned with `trans_mask`."""
+    B, T = trans_mask.shape
+    lengths = trans_mask.sum(dim=1).long()                  # # valid transitions per row
+    R = labels.to(boot.dtype).view(B)
+    G = torch.zeros_like(boot)
+    running = R.clone()
+    idx = torch.arange(B, device=boot.device)
+    for t in range(T - 1, -1, -1):
+        boot_t = gamma * ((1.0 - lam) * boot[:, t] + lam * running)
+        at_or_past_end = torch.full((B,), t, device=boot.device) >= (lengths - 1)
+        g_t = torch.where(at_or_past_end, R, boot_t)        # terminal (and padding) -> R
+        G[:, t] = g_t
+        running = g_t
+    return G
+
+
+def td_lambda_loss(pred_logits, boot, labels, trans_mask, *, lam, gamma=1.0,
+                   loss_name="focal", coh_weight=0.1, alpha_pos=0.7, focal_gamma=1.0):
+    """One loss for BOTH head kinds: regress the predicted per-transition logit onto the
+    lambda-return target. `pred_logits` [B,T] is the head's logit at each transition (for the
+    per-vocab Q head: the REALIZED action's logit; for the scalar V head: the state value), `boot`
+    [B,T] the target net's bootstrap value in probability space.
+
+    `loss_name="focal"` + `coh_weight>0` is the shipped recipe (focal + temporal smoothing);
+    `loss_name="bce"` + `coh_weight=0` is plain cross-entropy against the same target. At lam=1 this
+    reduces EXACTLY to `probe_loss` with the sequence label broadcast, so the sweep contains the
+    current training as its endpoint."""
+    G = lambda_return_targets(boot, labels, trans_mask, lam, gamma).detach()
+    if loss_name == "focal":
+        per = focal_loss_with_logits(pred_logits, G, alpha_pos, focal_gamma)
+    elif loss_name == "bce":
+        per = F.binary_cross_entropy_with_logits(pred_logits, G.to(pred_logits.dtype), reduction="none")
+    else:
+        raise ValueError(f"unknown loss_name: {loss_name}")
+    m = trans_mask.float()
+    loss = ((per * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)).mean()
+    if coh_weight:
+        loss = loss + coh_weight * td_coherence_loss(pred_logits, trans_mask)
+    return loss
+
+
 def vocab_td_loss(
     feats: torch.Tensor,             # [B, L, H] ORIGINAL post-norm hidden h (for the base softmax)
     value_hidden: torch.Tensor,      # [B, L, H] = transform(h) from the ONLINE head (grad flows)
