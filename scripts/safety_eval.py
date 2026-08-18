@@ -160,6 +160,9 @@ def do_gen(tag):
                   f"{arg / max(1, sel):.3f}", flush=True)
             # compile engagement: how many steps actually replayed a cudagraph (0 => eager fallback,
             # e.g. K beyond the capture ceiling). scratch reserve = K*scratch_seqs blocks.
+            if "mean_nucleus_size" in st:
+                print(f"  proposal: mean nucleus size = {st['mean_nucleus_size']:.1f} tokens "
+                      f"over {st['nucleus_steps']} steps (K={K}; K>>this adds only duplicates)", flush=True)
             print(f"  compile: replay_fired={st['replay_fired']} "
                   f"scratch_seqs={st['scratch_seqs']} scratch_blocks={st['scratch_blocks']}", flush=True)
         except Exception as e:

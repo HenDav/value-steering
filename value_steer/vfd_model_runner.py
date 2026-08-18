@@ -291,6 +291,12 @@ class VFDModelRunner(GPUModelRunner):
         # Diagnostic: per-row count of steps with no "safe" candidate (-> argmin fallback).
         self._argmin_accum = torch.zeros((), dtype=torch.long, device=device)
         self._select_accum = 0
+        # How many DISTINCT tokens can the value head even see? Candidates are drawn from the
+        # request's WARPED distribution (temp/top-p/top-k), so under top-p<1 the head only ever
+        # ranks the nucleus -- K-sampling is itself a plausibility restriction. Accumulated on
+        # device (no host sync) so a K sweep can tell where more candidates stop adding coverage.
+        self._nucleus_accum = torch.zeros((), dtype=torch.long, device=device)
+        self._nucleus_steps = 0
         # Diagnostic (env VFD_DUMP_HIDDEN): {req_id: [(committed_token_id, hidden_GPU), ...]} --
         # hiddens stay on device until worker_extension.vs_drain_dump transfers them (deferred D2H).
         # Populated in _select; consumed by scripts/decode_extract.py to capture decode features.
@@ -580,6 +586,8 @@ class VFDModelRunner(GPUModelRunner):
             # candidates depend on the other requests in the batch (and on their order) -- a
             # cross-request coupling absent from base decode. The per-request generator isolates them.
             gen = getattr(self.requests[req_id], "generator", None)
+            self._nucleus_accum += (probs > 0).sum()          # support size of the proposal
+            self._nucleus_steps += 1
             toks = torch.multinomial(probs, self.K, replacement=True, generator=gen)   # [K]
             self._pending_tok[req_id] = toks
             self._pending_logp[req_id] = torch.log(probs[toks].clamp_min(1e-12))

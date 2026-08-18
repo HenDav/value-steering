@@ -68,4 +68,8 @@ class ValueSteerWorkerExtension:
             out["replay_fired"] = int(getattr(r, "_vfd_replay_fired", 0))
             out["scratch_seqs"] = getattr(r, "_scratch_seqs", None)
             out["scratch_blocks"] = len(getattr(r, "_scratch_blocks", []) or [])
+            n = getattr(r, "_nucleus_steps", 0)
+            if n:                                   # mean proposal support -- where a K sweep saturates
+                out["mean_nucleus_size"] = float(r._nucleus_accum) / n
+                out["nucleus_steps"] = n
         return out
