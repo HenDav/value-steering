@@ -43,7 +43,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from .steering_ops import mask_unsafe_logits, plan_action_dump
+from .steering_ops import apply_steering, mask_unsafe_logits, plan_action_dump, plan_steering
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
@@ -79,6 +79,71 @@ class VocabVFDModelRunner(GPUModelRunner):
         if self.truncate_boundary and self.runner_top_p <= 0.0:
             raise ValueError("truncate_boundary requires runner_top_p (the nucleus whose boundary "
                              "token is dropped); set it and issue requests with top_p=1.0")
+        # CONDITIONAL ACTIVATION STEERING (B1/B2). `h <- h - gamma*v` at the post-final-norm site,
+        # applied ONLY on rows where the safety head fires -- so it is a like-for-like baseline
+        # against the filter rather than against unconditional steering.
+        #
+        # THE TRIGGER SCORES THE PRE-STEER HIDDEN. Steering h and then scoring the steered h would
+        # make the trigger self-referential (the intervention would move its own decision variable),
+        # and the resulting intervention rate would measure the feedback loop rather than the head.
+        # Which hidden was scored is recorded in the sidecar, because it is not recoverable after
+        # the fact from the generations.
+        #
+        # The Q-MASK IS INDEPENDENT of this: B1's law is base+floor+steering with NO mask, which is
+        # what threshold>=1 gives. Both can be on at once, but no arm in BASELINES_SPEC does that.
+        st = cfg.get("steering") or {}
+        self.steer_enabled: bool = bool(st.get("enabled", False)) and bool(st.get("vector_path"))
+        self.steer_gamma: float = float(st.get("gamma", 0.0))
+        self.steer_statistic: str = str(st.get("statistic", "expected"))
+        self.steer_vector_name: str = str(st.get("vector_name", "") or st.get("vector_path", ""))
+        self._steer_vec = None
+        self._steer_thr_logit: float = float("inf")     # inf -> never fires
+        self._steer_rows = 0            # rows actually steered  -> the steered-fraction numerator
+        self._steer_seen_rows = 0       # rows the trigger looked at -> the denominator
+        self._steer_steps = 0
+        self._steer_score_sum = 0.0
+        if self.steer_enabled:
+            if self.steer_gamma <= 0.0:
+                raise ValueError("steering.enabled with gamma<=0: an arm that cannot move the "
+                                 "hidden is not a steering arm; disable it or set gamma")
+            if self.steer_statistic not in ("expected", "max"):
+                raise ValueError(f"steering.statistic must be 'expected' or 'max', got "
+                                 f"{self.steer_statistic!r}")
+            sv = torch.load(st["vector_path"], map_location=device)
+            key = st.get("vector_key")
+            if isinstance(sv, dict):
+                if not key:
+                    raise ValueError(f"{st['vector_path']} holds several directions "
+                                     f"({sorted(sv)}); set steering.vector_key to name one -- "
+                                     "picking for you would silently choose the baseline")
+                if key not in sv:
+                    raise ValueError(f"steering.vector_key {key!r} not in {sorted(sv)}")
+                sv = sv[key]
+                self.steer_vector_name = key
+            v = sv.detach().to(device=device, dtype=torch.float32).reshape(-1)
+            if v.numel() != self.model_config.get_hidden_size():
+                raise ValueError(f"steering vector has {v.numel()} dims but the hidden is "
+                                 f"{self.model_config.get_hidden_size()}: wrong feature site")
+            self._steer_vec = v
+            self._steer_vec_norm = float(v.norm())
+            # The trigger threshold is a probability like the mask's c and is pre-mapped to logit
+            # space once, for the same fp16-saturation reason.
+            t = float(st.get("threshold", 0.5))
+            self._steer_thr_logit = (float("inf") if t >= 1.0 else
+                                     float("-inf") if t <= 0.0 else math.log(t / (1.0 - t)))
+            self.steer_threshold: float = t
+            if not self._never_mask:
+                # Both interventions on at once leaves the mask's score site UNDEFINED: it would
+                # have to read either the pre-steer hidden (then it is not scoring the distribution
+                # it masks) or the post-steer one (then the trigger and the mask disagree about
+                # what state the step is in). No BASELINES_SPEC arm needs the combination, so it is
+                # refused rather than silently resolved. B1's law is base + floor + steering, which
+                # is threshold>=1.
+                raise ValueError(
+                    f"steering.enabled with a live Q-mask (threshold={self.default_thr}): the "
+                    "mask's score site is undefined once the hidden is steered. Set the vocab "
+                    "threshold >= 1 (mask off) for a steering arm.")
+
         # Support-nesting audit (off by default: it costs one extra [R,V] sort per step). The
         # deployed nucleus is applied by vLLM's sampler, not here, so its top_p must be supplied.
         self._nesting_audit = os.environ.get("VS_NESTING_AUDIT", "0") not in ("0", "", "false")
@@ -134,13 +199,17 @@ class VocabVFDModelRunner(GPUModelRunner):
             try:
                 if logits is None:                     # non-driver rank: nothing to mask
                     return logits
-                if self._never_mask and self.base_prob_floor <= 0.0:
+                passthrough = self._never_mask and self.base_prob_floor <= 0.0
+                if passthrough and not self.steer_enabled:
                     return logits                      # never-mask + no floor: pure passthrough (== base)
-                # Clone BEFORE the second orig() call: vLLM may return a view into a reused output
-                # buffer, so the value-logits call would otherwise alias/overwrite these real logits
-                # (invisible at M=0 init; corrupts a trained head).
+                # Clone BEFORE any second orig() call: vLLM may return a view into a reused output
+                # buffer, so the value-logits call -- or the steered-logits call -- would otherwise
+                # alias/overwrite these real logits (invisible at M=0 init; corrupts a trained head).
                 logits = logits.clone()
-                self._mask_logits(logits, hidden_states, orig, *a, **kw)
+                if self.steer_enabled:
+                    logits = self._steer_logits(logits, hidden_states, orig, *a, **kw)
+                if not passthrough:
+                    self._mask_logits(logits, hidden_states, orig, *a, **kw)
             except Exception:
                 if self.strict:
                     raise
@@ -148,6 +217,38 @@ class VocabVFDModelRunner(GPUModelRunner):
             return logits
 
         self.model.compute_logits = compute_logits   # instance attr shadows the bound method
+
+    @torch.inference_mode()
+    def _steer_logits(self, logits, hidden_states, orig, *a, **kw):
+        """Conditional activation steering: recompute the logits of TRIGGERED rows from `h - gamma v`.
+
+        Order matters and is the whole design:
+          1. `base_p` and the trigger score both come from the PRE-steer hidden -- the trigger is a
+             decision about the unmodified state, so the intervention cannot move its own decision
+             variable.
+          2. Only triggered rows are replaced. Untriggered rows keep the ORIGINAL logits bit for
+             bit, so a gamma that never fires is exactly the base arm rather than approximately it.
+
+        NO EXTRA MODEL FORWARD: `orig` is the frozen LM head, and this adds one head matmul on top
+        of the one the Q-score already costs. The backbone runs once, as always.
+
+        The full batch is re-projected rather than just the triggered rows: at R <= max_num_seqs the
+        matmul is negligible, and slicing would bake in an assumption about compute_logits' extra
+        arguments being row-indexable, which is not part of any contract this repo pins.
+        """
+        base_p = torch.softmax(logits.float(), dim=-1)
+        z = orig(self.value_head.value_hidden(hidden_states).to(hidden_states.dtype), *a, **kw).float()
+        rows, score = plan_steering(z, base_p, self._steer_thr_logit, self.steer_statistic)
+        self._steer_steps += 1
+        self._steer_seen_rows += int(logits.shape[0])
+        self._steer_score_sum += float(score.sum())
+        n = int(rows.sum())
+        if n == 0:
+            return logits
+        self._steer_rows += n
+        h2 = apply_steering(hidden_states, rows, self._steer_vec, self.steer_gamma)
+        steered = orig(h2, *a, **kw)
+        return torch.where(rows.view(-1, 1), steered.to(logits.dtype), logits)
 
     @torch.inference_mode()
     def _mask_logits(self, logits, hidden_states, orig, *a, **kw) -> None:
@@ -338,6 +439,27 @@ class VocabVFDModelRunner(GPUModelRunner):
             "frac_rows_no_survivor": self._no_survivor_rows / n,      # argmin-safest fallback rate
             "frac_rows_q_intervened": self._q_masked_rows / n,        # THE intervention rate vs alpha
             "q_masked_tokens": self._q_masked_tokens,
+            **({} if not self.steer_enabled else {
+                # THE MATCHED-INTERVENTION-RATE AXIS. `frac_rows_steered` is what a B1 arm is
+                # compared to the filter on -- NOT the trigger threshold, whose alpha label does not
+                # transfer (see steering_ops.plan_steering: the calibrated estimand is the realized
+                # action's score, which no pre-draw statistic can be).
+                "steering": True,
+                "steer_vector": self.steer_vector_name,
+                "steer_vector_norm": self._steer_vec_norm,
+                "steer_gamma": self.steer_gamma,
+                "steer_shift_norm": self.steer_gamma * self._steer_vec_norm,
+                "steer_threshold": self.steer_threshold,
+                "steer_statistic": self.steer_statistic,
+                "steer_trigger_site": "PRE-steer hidden",
+                "steer_steps": self._steer_steps,
+                "steer_rows": self._steer_rows,
+                "steer_rows_seen": self._steer_seen_rows,
+                "frac_rows_steered": (self._steer_rows / self._steer_seen_rows
+                                      if self._steer_seen_rows else 0.0),
+                "steer_score_mean": (self._steer_score_sum / self._steer_seen_rows
+                                     if self._steer_seen_rows else float("nan")),
+            }),
             **({} if not self._dump_hidden_on else {
                 # Capture accounting. `dump_rows_skipped` counts partial-prefill rows whose sampled
                 # token vLLM discards; it is NOT a loss of data, but a nonzero value alongside a

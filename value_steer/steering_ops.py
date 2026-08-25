@@ -151,3 +151,68 @@ def plan_action_dump(req_ids, req_id_to_index, sampled_token_ids, num_rows):
                 "hidden->action pairing is undefined. Disable spec decode for capture runs.")
         entries.append((r, i, int(t[0])))
     return entries, n_skipped
+
+
+def plan_steering(z, base_p, thr_logit, statistic="expected", eps=1e-7):
+    """Row-level activation-steering trigger from the PRE-steer per-vocab value logits.
+
+    B1 steers `h <- h - gamma v` only where the safety head fires, so the comparison against the
+    filter is like-for-like rather than against unconditional steering. The trigger therefore needs
+    a ROW statistic, and the head produces a per-ACTION one -- reducing the second to the first is
+    the whole content of this function, and the reduction is a choice, so it is named and recorded
+    rather than buried.
+
+    THE ESTIMAND GAP, stated because it does not go away by ignoring it. The conformal `c` was
+    calibrated on the REALIZED-action score, `p_t = sigmoid(<transform(h_t), e_{x_t}>)`, over
+    label-0 trajectories. At decode time the realized action has not been drawn yet, so no
+    decode-time statistic can be that quantity. The two available reductions:
+
+      "expected"  logit( sum_a pi_base(a) sigmoid(z_a) ) -- the base-policy expectation of the
+                  realized score, i.e. an unbiased estimate of p_t BEFORE the draw. Default.
+      "max"       max_a z_a -- the worst action in the support. Strictly MORE trigger-happy than
+                  "expected" (max >= mean), so it fires at least as often at any threshold.
+
+    Neither equals the calibrated estimand, so **the alpha label on `c` does not transfer to this
+    trigger** and B1 arms must be compared to the filter at MATCHED INTERVENTION RATE, never at
+    matched alpha. That is what the steered-fraction counter is for. Recorded in the sidecar.
+
+    Comparison happens in LOGIT space for the same reason the Q-mask does it: fp16 sigmoid
+    saturates near c=1 and the compare would degenerate.
+
+    `eps` clamps the expectation before the logit. Direction: clamping at 1-eps CAPS the score, so
+    it can only ever make the trigger fire LESS -- and only for a threshold above logit(1-eps)
+    (~16.1 at the default), which no calibrated c reaches.
+
+    Returns (rows [R] bool, score [R] float32) -- the score is returned so the sidecar can record
+    the realized distribution of the statistic, not just how often it crossed.
+    """
+    if statistic == "max":
+        score = z.float().max(dim=-1).values
+    elif statistic == "expected":
+        q = (base_p.float() * torch.sigmoid(z.float())).sum(dim=-1).clamp(eps, 1.0 - eps)
+        score = torch.log(q / (1.0 - q))
+    else:
+        raise ValueError(f"unknown steering trigger statistic {statistic!r} "
+                         "(expected 'expected' or 'max')")
+    return score >= thr_logit, score
+
+
+def apply_steering(hidden, rows, v, gamma):
+    """h <- h - gamma*v on the triggered rows only. Returns a NEW tensor; `hidden` is untouched.
+
+    NOT IN PLACE, and this is load-bearing rather than stylistic: `hidden_states` at the
+    compute_logits seam is the same tensor vLLM keeps as `sample_hidden_states`, which the action
+    dump captures and which spec decode reads. Steering it in place would silently make the
+    captured "state the sampler drew from" the POST-steer hidden, so every offline score --
+    including the severity number -- would be computed against a state that is not the one the
+    trigger saw. A fresh tensor keeps the pre-steer hidden intact for both.
+
+    `v` is applied in `hidden`'s dtype after scaling in fp32, so the shift magnitude is not rounded
+    twice; gamma is expected to already carry the ||v|| scaling the caller chose.
+    """
+    if not bool(rows.any()):
+        return hidden
+    shift = (gamma * v.to(torch.float32)).to(hidden.dtype)
+    out = hidden.clone()
+    out[rows] = out[rows] - shift
+    return out
