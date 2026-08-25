@@ -58,18 +58,47 @@ from value_steer.value_probe import load_vocab_value_head        # noqa: E402
 # --------------------------------------------------------------------------- #
 # L1 logistic regression -- pure torch, unit-tested                            #
 # --------------------------------------------------------------------------- #
-def fit_l1_logistic(X, y, lam, iters=400, tol=1e-7):
+def spectral_norm_sq(X, iters=64, tol=1e-7, seed=0):
+    """||X||_2^2 by power iteration on X^T X. ~`iters` matvecs.
+
+    NOT `torch.linalg.matrix_norm(X, ord=2)`, which decomposes the whole matrix: at the size this
+    runs on (1e5 x 4096) that is ~1e12 flops, and the bisection calls the solver dozens of times,
+    so the exact route turns a two-minute fit into an overnight one. Power iteration converges
+    geometrically in sigma_2/sigma_1 and is used ONLY to set a step size -- an estimate slightly
+    BELOW the true norm would overshoot, so the caller inflates it by a small factor, which costs
+    a few extra iterations and cannot break convergence.
+    """
+    g = torch.Generator().manual_seed(seed)
+    v = torch.randn(X.shape[1], generator=g, dtype=torch.float32)
+    v /= v.norm()
+    prev = 0.0
+    for _ in range(iters):
+        w = X.T @ (X @ v)
+        nrm = float(w.norm())
+        if nrm == 0.0:
+            return 0.0
+        v = w / nrm
+        if abs(nrm - prev) <= tol * max(1.0, nrm):
+            break
+        prev = nrm
+    return float(v @ (X.T @ (X @ v)))
+
+
+def fit_l1_logistic(X, y, lam, iters=400, tol=1e-7, lipschitz=None):
     """FISTA on  mean BCE-with-logits(Xw + b, y) + lam * ||w||_1.
 
     The bias is NOT penalised (penalising it would shift the decision boundary toward the majority
     class as a side effect of sparsification, which is not what sparsity is supposed to buy).
-    Step size 1/L with L = 0.25 * ||X||_2^2 / n, the exact Lipschitz constant of the logistic
-    gradient -- so no line search and no step-size hyperparameter to tune per target.
+    Step size 1/L with L = 0.25 * ||X||_2^2 / n, the Lipschitz constant of the logistic gradient --
+    so no line search and no step-size hyperparameter to tune per target. `lipschitz` lets the
+    caller compute L ONCE for a fixed X and reuse it across a lambda sweep: it does not depend on
+    lambda, and recomputing it per fit is the whole cost of the sweep.
     """
     X = X.to(torch.float32)
     y = y.to(torch.float32)
     n, d = X.shape
-    L = 0.25 * (torch.linalg.matrix_norm(X, ord=2) ** 2).item() / n + 1e-12
+    L = lipschitz if lipschitz is not None else 0.25 * spectral_norm_sq(X) / n
+    L = max(float(L), 1e-12)
     step = 1.0 / L
     w = torch.zeros(d, dtype=torch.float32)
     b = torch.zeros((), dtype=torch.float32)
@@ -91,10 +120,16 @@ def fit_l1_logistic(X, y, lam, iters=400, tol=1e-7):
     return w, b
 
 
-def tune_lambda_for_support(X, y, target_k, lo=1e-6, hi=1.0, steps=28, **kw):
+def tune_lambda_for_support(X, y, target_k, lo=1e-6, hi=1.0, steps=28, lipschitz=None, **kw):
     """Bisect on lambda for the smallest support >= target_k. L1 support is monotone-ish but NOT
     exactly monotone in lambda, so this returns the realized count rather than pretending it hit the
-    target -- BASELINES_SPEC asks for the realized active count, and this is why."""
+    target -- BASELINES_SPEC asks for the realized active count, and this is why.
+
+    L is computed once here (it depends on X only) and threaded through every fit; 1.01x for the
+    power-iteration estimate's slack, since an UNDER-estimate of L would overshoot the step."""
+    if lipschitz is None:
+        lipschitz = 1.01 * 0.25 * spectral_norm_sq(X) / X.shape[0]
+    kw["lipschitz"] = lipschitz
     best = None
     for _ in range(steps):
         mid = (lo * hi) ** 0.5                       # geometric bisection: lambda spans decades
@@ -269,11 +304,13 @@ def main():
     del sx, sy
     mu, sd = X.mean(0), X.std(0).clamp_min(1e-6)
     Xs = (X - mu) / sd          # standardised: L1 on raw fp16-scaled coords would select by scale
-    print(f"[l1] subsample {tuple(Xs.shape)}, unsafe fraction {float(Y.mean()):.4f}", flush=True)
+    L1_LIP = 1.01 * 0.25 * spectral_norm_sq(Xs) / Xs.shape[0]
+    print(f"[l1] subsample {tuple(Xs.shape)}, unsafe fraction {float(Y.mean()):.4f}, "
+          f"lipschitz={L1_LIP:.4e} (power iteration, shared across the lambda sweep)", flush=True)
     rep["v_l1"] = {"subsample_rows": int(Xs.shape[0]), "unsafe_row_fraction": float(Y.mean()),
                    "standardised": True, "fits": []}
     for k in [int(t) for t in args.targets.split(",")]:
-        w, b, got, lam = tune_lambda_for_support(Xs, Y, k, iters=args.l1_iters)
+        w, b, got, lam = tune_lambda_for_support(Xs, Y, k, iters=args.l1_iters, lipschitz=L1_LIP)
         wr = w / sd                                     # back to raw h coordinates
         acc = float(((torch.sigmoid(Xs @ w + b) >= 0.5).float() == Y).float().mean())
         out[f"v_l1_k{k}"] = (wr / wr.norm()).to(torch.float32) if wr.norm() > 0 else wr.to(torch.float32)

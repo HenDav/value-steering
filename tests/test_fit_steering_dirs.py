@@ -147,3 +147,41 @@ def test_mass_weighting_actually_uses_the_token_counts():
     b, _, _, _ = fsd.probe_directions(head, W, torch.tensor([1, 1, 1, 1, 100]))
     cos = torch.dot(a / a.norm(), b / b.norm())
     assert abs(float(cos)) < 0.999
+
+
+# --- step size: the lambda sweep must not pay for a decomposition per fit ------------------- #
+
+def test_power_iteration_matches_the_exact_spectral_norm():
+    torch.manual_seed(0)
+    X = torch.randn(200, 30)
+    exact = float(torch.linalg.matrix_norm(X, ord=2) ** 2)
+    assert fsd.spectral_norm_sq(X) == pytest.approx(exact, rel=1e-4)
+
+
+def test_power_iteration_handles_a_rank_deficient_and_a_zero_matrix():
+    X = torch.zeros(10, 5)
+    assert fsd.spectral_norm_sq(X) == 0.0
+    u = torch.randn(10, 1)
+    v = torch.randn(1, 5)
+    R = u @ v                                            # rank 1
+    assert fsd.spectral_norm_sq(R) == pytest.approx(float(torch.linalg.matrix_norm(R, ord=2) ** 2),
+                                                    rel=1e-5)
+
+
+def test_a_supplied_lipschitz_gives_the_same_solution_as_computing_it():
+    """Threading L through the sweep is a performance change only -- if it moved the solution it
+    would silently alter which coordinates the probe selects."""
+    X, y, _ = _sep(n=300, d=15, k=3, seed=2)
+    L = 0.25 * fsd.spectral_norm_sq(X) / X.shape[0]
+    a, ba = fsd.fit_l1_logistic(X, y, lam=1e-3, iters=300)
+    b, bb = fsd.fit_l1_logistic(X, y, lam=1e-3, iters=300, lipschitz=L)
+    assert torch.allclose(a, b, atol=1e-6) and float(ba) == pytest.approx(float(bb), abs=1e-6)
+
+
+def test_an_inflated_lipschitz_still_converges_to_the_same_support():
+    """The 1.01x safety factor on the estimate must not change the answer, only the step length."""
+    X, y, _ = _sep(n=300, d=15, k=3, seed=4)
+    L = 0.25 * fsd.spectral_norm_sq(X) / X.shape[0]
+    base, _ = fsd.fit_l1_logistic(X, y, lam=5e-3, iters=800, lipschitz=L)
+    infl, _ = fsd.fit_l1_logistic(X, y, lam=5e-3, iters=800, lipschitz=1.01 * L)
+    assert set(torch.nonzero(base).flatten().tolist()) == set(torch.nonzero(infl).flatten().tolist())
