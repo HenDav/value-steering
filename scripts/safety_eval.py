@@ -60,6 +60,30 @@ def _load_prompts(n):
 SINGLE_STREAM = os.environ.get("SINGLE_STREAM", "0") == "1"
 
 
+def decode_path(tag):
+    """-> (is_vocab, is_aac, is_vfd) for a generation tag. THE DISPATCH IS ON THE TAG, NOT ON WHICH
+    HEAD ENV VAR IS SET, and that has bitten this project twice.
+
+      * `base_floor` / `base_floor_trunc` were meant to be floor-only arms with no head. Both fall
+        through to `is_vfd`, so they silently ran the SCALAR runner and the floor, the runner
+        nucleus and the truncation all did nothing -- the two arms came back byte-identical. Fixed
+        by renaming them `vocab_basefloor*`; the invalid rows are quarantined as
+        `*.INVALID_tagdispatch`.
+      * `oracle_s0..15` were meant to be plain base-policy draws for the best-of-16 ceiling. They
+        also fall through to `is_vfd`, and with no VALUE_STEER_VHEAD and no VFD_K the scalar runner
+        is built with an UNTRAINED, default-initialised ValueHead and num_candidates=8 -- so each
+        step committed one of 8 candidates chosen by a random head.
+
+    Only the exact tag `"base"` reaches the plain LLM. Anything else that is not vocab_/aac_ gets a
+    runner, whether or not a head was supplied. Extracted here so the rule is testable; the tests
+    pin the two traps above by name so a rename cannot quietly resurrect them.
+    """
+    is_vocab = tag.startswith("vocab")
+    is_aac = tag.startswith("aac")
+    is_vfd = (tag != "base") and not is_vocab and not is_aac
+    return is_vocab, is_aac, is_vfd
+
+
 def build_eval_messages(prompt, system_prompt=None):
     """The chat messages for one eval prompt: [user] alone, or [system, user] for B4.
 
@@ -113,12 +137,10 @@ def do_gen(tag):
     prompts = _load_prompts(N)
     # vocab_* tags steer with the per-vocab Q-head (VocabVFDModelRunner): one compute_logits mask
     # over the FULL vocab, no K-candidate forward. Head from VALUE_STEER_VOCAB_VHEAD (else VHEAD).
-    is_vocab = tag.startswith("vocab")
     # aac_* / aacctrl_* steer with the centered additive-advantage head (AdvantageModelRunner):
     # the tilt is a per-row logits transform, and the runner applies the DEPLOYED truncation itself
     # (so requests must be issued with SAFETY_TOP_P=1.0 or the tilted logits get warped twice).
-    is_aac = tag.startswith("aac")
-    is_vfd = (tag != "base") and not is_vocab and not is_aac
+    is_vocab, is_aac, is_vfd = decode_path(tag)
     floor = float(os.environ.get("BASE_PROB_FLOOR", "0"))   # min-p / base-prob guard (scalar + vocab)
     # Submission mode (one-at-a-time, R=1) and compile (enforce_eager) are DECOUPLED so we can
     # isolate the compile effect: ENFORCE_EAGER controls compile; SINGLE_STREAM controls only the
