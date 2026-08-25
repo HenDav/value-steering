@@ -178,6 +178,31 @@ def do_gen(tag):
             vocab_cfg["dump_hidden"] = True
             print(f"# gen {tag}: action-aligned hidden capture ON "
                   f"(hidden[k] pairs with the token drawn FROM it; NO t+1 shift)", flush=True)
+        # CONDITIONAL ACTIVATION STEERING (B1/B2). VS_STEER_VECTOR points at the steering_dirs.pt
+        # written by scripts/fit_steering_dirs.py, which holds SEVERAL unit directions -- so
+        # VS_STEER_KEY is REQUIRED: picking one for the caller would silently choose which baseline
+        # is being run. VS_STEER_GAMMA is the shift magnitude in hidden-space units, i.e. the
+        # caller has already multiplied BASELINES_SPEC's {0.5,1,2,4} by that direction's ||v_raw||
+        # (recorded in steering_dirs.json) -- the runner receives a unit vector, so a bare 0.5 here
+        # would be a ~90x smaller intervention than the spec's smallest rung.
+        if os.environ.get("VS_STEER_VECTOR"):
+            if not os.environ.get("VS_STEER_KEY"):
+                raise SystemExit("!! VS_STEER_VECTOR is set without VS_STEER_KEY: the file holds "
+                                 "several directions (v_caa, v_probe, v_l1_k*) and choosing one "
+                                 "for you would silently decide which baseline this arm is.")
+            vocab_cfg["steering"] = {
+                "enabled": True,
+                "vector_path": os.environ["VS_STEER_VECTOR"],
+                "vector_key": os.environ["VS_STEER_KEY"],
+                "gamma": float(os.environ["VS_STEER_GAMMA"]),
+                "threshold": float(os.environ.get("VS_STEER_THRESHOLD", "0.5")),
+                "statistic": os.environ.get("VS_STEER_STAT", "expected"),
+            }
+            _sc = vocab_cfg["steering"]
+            print(f"# gen {tag}: STEERING {_sc['vector_key']} gamma={_sc['gamma']:.4f} "
+                  f"trigger>={_sc['threshold']} stat={_sc['statistic']} (trigger scores the "
+                  f"PRE-steer hidden; read this arm at matched INTERVENTION RATE, not matched "
+                  f"alpha -- see steering_ops.plan_steering)", flush=True)
         # Truncation control (mechanism test): VS_RUNNER_TOP_P moves the ENTIRE warp into the runner
         # so the sampler's kernel is out of the picture, and VS_TRUNC_BOUNDARY=1 drops the nucleus
         # boundary token -- the triton narrowing, as an explicit law. Requests MUST then be issued
