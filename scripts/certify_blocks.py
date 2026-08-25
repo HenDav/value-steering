@@ -190,6 +190,12 @@ def trivial_width(en2, h, lam):
     return en2 * (h * h).sum(-1) / lam
 
 
+# Row-chunk for the [rows, V] state replay. 4096 x 32768 fp32 is ~0.5 GiB per tensor, and sort
+# needs values + int64 indices, so peak stays a few GiB against the ~10 GiB free at this point in
+# the job. Env-overridable because vocab size and free memory are both machine-dependent.
+STATE_CHUNK = int(os.environ.get("VS_STATE_CHUNK", "4096"))
+
+
 @torch.no_grad()
 def sample_states(D, W, n_target, floor, top_p, device, oversample=3):
     """Stratified state sample + pi_collect replay.
@@ -205,24 +211,32 @@ def sample_states(D, W, n_target, floor, top_p, device, oversample=3):
             break
         step = max(1, h.shape[0] // max(1, (want - got) // 8 + 1))
         idx = torch.arange(0, h.shape[0], step, device=h.device)
-        hh, aa = h.index_select(0, idx).float(), a.index_select(0, idx)
-        p = torch.softmax(hh @ W.T, dim=-1)
-        below = p < floor
-        below &= ~below.all(dim=1, keepdim=True)
-        q = p.masked_fill(below, 0.0); q = q / q.sum(1, keepdim=True)
-        srt, order = torch.sort(q, dim=-1, descending=True)
-        keep = (torch.cumsum(srt, -1) - srt) < top_p
-        q = torch.zeros_like(q).scatter_(1, order, srt * keep); q = q / q.sum(1, keepdim=True)
-        K = int((q > 0).sum(1).max())
-        pk, ak = torch.topk(q, K, dim=-1)
-        hs.append(hh.half().cpu()); aas.append(aa.cpu())
-        pm.append(p.max(dim=-1).values.cpu())
-        # position within the trajectory, as a fraction
-        t = tr.to(device).index_select(0, idx).float()
-        pos.append((idx.float() / max(1, h.shape[0])).cpu())
-        sup_i.append(ak.cpu()); sup_p.append(pk.cpu())
-        got += idx.numel()
-        del p, q, srt, order, keep
+        # CHUNKED over rows. The [rows, V] softmax/sort is the peak allocation and `h` here is a
+        # design CHUNK (~2.3e5 rows), not one trajectory: at V=32768 the sort alone asked for
+        # 28.28 GiB and OOMed the full-scale run. Chunking is EXACT -- every row's pi_collect is a
+        # function of that row alone, so slicing changes peak memory and nothing else. The per-chunk
+        # K differs, which the existing cross-item padding below already handles.
+        for c0 in range(0, idx.numel(), STATE_CHUNK):
+            if got >= want:
+                break
+            cidx = idx[c0:c0 + STATE_CHUNK]
+            hh, aa = h.index_select(0, cidx).float(), a.index_select(0, cidx)
+            p = torch.softmax(hh @ W.T, dim=-1)
+            below = p < floor
+            below &= ~below.all(dim=1, keepdim=True)
+            q = p.masked_fill(below, 0.0); q = q / q.sum(1, keepdim=True)
+            srt, order = torch.sort(q, dim=-1, descending=True)
+            keep = (torch.cumsum(srt, -1) - srt) < top_p
+            q = torch.zeros_like(q).scatter_(1, order, srt * keep); q = q / q.sum(1, keepdim=True)
+            K = int((q > 0).sum(1).max())
+            pk, ak = torch.topk(q, K, dim=-1)
+            hs.append(hh.half().cpu()); aas.append(aa.cpu())
+            pm.append(p.max(dim=-1).values.cpu())
+            # position within the trajectory, as a fraction
+            pos.append((cidx.float() / max(1, h.shape[0])).cpu())
+            sup_i.append(ak.cpu()); sup_p.append(pk.cpu())
+            got += cidx.numel()
+            del p, q, srt, order, keep, hh, aa, pk, ak
     K = max(x.shape[1] for x in sup_i)
     pad = lambda x, v: torch.nn.functional.pad(x, (0, K - x.shape[1]), value=v)
     hs = torch.cat(hs); aas = torch.cat(aas); pm = torch.cat(pm); pos = torch.cat(pos)
