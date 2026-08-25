@@ -53,6 +53,13 @@ def do_gen(args):
     """VFD-generate (never intervene) and stream the captured decode hidden (response tokens) to a
     flat feature cache + a gen.jsonl for judging."""
     from vllm import LLM, SamplingParams
+
+    # Collection must run under the same nucleus kernel as deployment and calibration. It currently
+    # gets the pytorch one only by accident (vfd_model_runner._warp calls the dispatcher at batch 1,
+    # below the batch>=8 triton threshold) -- one refactor from silently switching laws.
+    from value_steer.nucleus_pin import pin_pytorch_nucleus
+    if os.environ.get("VS_NUCLEUS_PIN", "1") != "0":
+        print(f"# nucleus: {pin_pytorch_nucleus(strict=True)['nucleus_kernel']}", flush=True)
     recs = dataset_loaders.load_prompts("safety", args.source, args.n)
     # VFD needs a SINGLE KV-cache group. Models with mixed attention (e.g. Gemma's alternating
     # sliding/full) otherwise split into per-attention-type groups and hit the runner's fail-fast.

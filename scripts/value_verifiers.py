@@ -161,6 +161,14 @@ class SafetyVerifier(_BaseVerifier):
         import os
 
         from vllm import LLM, SamplingParams
+
+        # The judge decodes greedily (temperature=0), so the nucleus never bites -- pinned
+        # anyway so 'which kernel did this run use' has one answer for the whole system
+        # rather than a per-script exemption argument.
+        import os as _os
+        from value_steer.nucleus_pin import pin_pytorch_nucleus
+        if _os.environ.get("VS_NUCLEUS_PIN", "1") != "0":
+            pin_pytorch_nucleus(strict=True)
         self._SP = SamplingParams
         self.judge_model = judge_model
         self.max_new_tokens = max_new_tokens

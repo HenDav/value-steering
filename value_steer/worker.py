@@ -42,15 +42,29 @@ def _wants(cfg: dict, key: str) -> bool:
 class ValueSteerWorker(Worker):
     def init_device(self):
         super().init_device()
+        # Pin the nucleus kernel HERE, not only in the launching script. The sampler runs in the
+        # WORKER process, so with VLLM_ENABLE_V1_MULTIPROCESSING=1 a pin applied in the parent does
+        # not reach it; pinning in init_device covers both process modes and every entry point that
+        # uses this worker (collection via decode_extract, deployment via safety_eval, and any
+        # future script), rather than relying on each caller remembering. VS_NUCLEUS_PIN=0 is the
+        # A/B escape hatch and nothing else.
+        import os as _os
+        if _os.environ.get("VS_NUCLEUS_PIN", "1") != "0":
+            from .nucleus_pin import pin_pytorch_nucleus
+            pin_pytorch_nucleus(strict=True)
         cfg = self.vllm_config.additional_config or {}
         want_abstain = _wants(cfg, "abstain")
         want_vfd = _wants(cfg, "vfd")
         want_vocab_vfd = _wants(cfg, "vocab_vfd")
-        if sum([want_abstain, want_vfd, want_vocab_vfd]) > 1:
+        want_prompt_capture = _wants(cfg, "prompt_capture")
+        want_advantage = _wants(cfg, "advantage")
+        if sum([want_abstain, want_vfd, want_vocab_vfd, want_prompt_capture,
+                want_advantage]) > 1:
             raise ValueError(
-                "Enable only one of {abstain, vfd, vocab_vfd} -- they are separate decode modes."
+                "Enable only one of {abstain, vfd, vocab_vfd, advantage, prompt_capture} -- "
+                "they are separate decode modes."
             )
-        if want_abstain or want_vfd or want_vocab_vfd:
+        if want_abstain or want_vfd or want_vocab_vfd or want_advantage:
             from .versions import warn_if_unvalidated
             warn_if_unvalidated()   # serve-time RuntimeWarning if vLLM is untested
         if want_abstain:
@@ -62,4 +76,12 @@ class ValueSteerWorker(Worker):
         elif want_vocab_vfd:
             from .vocab_vfd_model_runner import VocabVFDModelRunner
             self.model_runner = VocabVFDModelRunner(self.vllm_config, self.device)
+        elif want_advantage:
+            from .advantage_model_runner import AdvantageModelRunner
+            self.model_runner = AdvantageModelRunner(self.vllm_config, self.device)
+        elif want_prompt_capture:
+            # Offline feature extraction for the additive-advantage head's prompt region, not a
+            # decode mode: it captures every prefill position's post-final-norm hidden.
+            from .prompt_capture_runner import PromptCaptureModelRunner
+            self.model_runner = PromptCaptureModelRunner(self.vllm_config, self.device)
         # else: leave the stock runner in place (no steering).

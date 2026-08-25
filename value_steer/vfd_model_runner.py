@@ -594,11 +594,22 @@ class VFDModelRunner(GPUModelRunner):
 
     def _warp(self, logits: torch.Tensor, req_id: str) -> torch.Tensor:
         """Apply the request's temperature + top_k/top_p so candidates are drawn from EXACTLY
-        vLLM's sampling distribution. We call vLLM's own apply_top_k_top_p rather than the pure
-        warp_logits helper: warp_logits' nucleus boundary convention (keep-crossing-token) differs
-        from vLLM's (remove-from-bottom cumsum<=1-p) by one token, so it drew from a slightly
-        BROADER nucleus -> off-vLLM-nucleus tokens -> long-run degeneration (newline/word loops).
-        Grounded against pinned vLLM 0.19.1: apply_top_k_top_p(logits[B,V], k|None, p|None)."""
+        vLLM's sampling distribution. Calls vLLM's own apply_top_k_top_p, not the warp_logits helper.
+        Grounded against pinned vLLM 0.19.1: apply_top_k_top_p(logits[B,V], k|None, p|None).
+
+        CORRECTION (2026-08-25, measured). The original note here said warp_logits keeps the
+        crossing token while "vLLM's" convention removes from the bottom, i.e. is one token
+        narrower. Measured on 10k real floored decode rows, warp_logits agrees with vLLM's PYTORCH
+        kernel EXACTLY (0/10000 rows differing). The one-token-narrower behaviour belongs to vLLM's
+        TRITON kernel, which apply_top_k_top_p dispatches to at batch>=8 and which drops the token
+        crossing top_p on 23.34% of floored rows. So the degeneration this comment attributed to
+        warp_logits was the triton/pytorch split, misattributed.
+
+        NOTE ON BATCH SIZE, load-bearing: this is called from a PER-REQUEST loop with
+        out.unsqueeze(0), i.e. batch 1, which is below the batch>=8 triton threshold. Collection
+        therefore always ran on the pytorch kernel -- by accident of the loop structure, not by
+        design. value_steer.nucleus_pin now makes that explicit rather than incidental; do not
+        "optimise" this into a batched call without keeping the pin."""
         from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
         sp = self.requests[req_id].sampling_params
         temperature = float(getattr(sp, "temperature", 1.0) or 1.0)

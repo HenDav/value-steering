@@ -55,13 +55,28 @@ class ValueSteerWorkerExtension:
                 f"no lm_head.weight on {type(self.model_runner.model).__name__} -- cannot dump unembed")
         return w.detach().to(torch.float16).cpu()
 
+    def vs_take_prompt_hidden(self):
+        """Drain the prompt-capture buffer: the [num_prompt_tokens, H] post-final-norm block of the
+        last forward, fp16 on CPU. None when the capture runner is not installed or already drained
+        (see prompt_capture_runner.PromptCaptureModelRunner)."""
+        take = getattr(self.model_runner, "pc_take", None)
+        return None if take is None else take()
+
     def vs_stats(self) -> dict:
         """Decode-time diagnostics from whichever value-steering runner is installed: the vocab
         runner's OOD `filter_stats`, and/or the scalar VFD runner's argmin/compile counters."""
         r = self.model_runner
         out = {}
+        if hasattr(r, "advantage_stats"):                 # AdvantageModelRunner
+            # Was missing, so mean_clipped_mass -- the ONLY evidence of whether the tilt
+            # numerator was clamped, i.e. whether an arm ran above its lambda ceiling -- has
+            # never been observable. Three AAC arms were later found to have been generated
+            # above their true ceilings with no record either way.
+            out.update(r.advantage_stats())
         if hasattr(r, "filter_stats"):                    # VocabVFDModelRunner
             out.update(r.filter_stats())
+        if hasattr(r, "pc_stats"):                        # PromptCaptureModelRunner
+            out.update(r.pc_stats())
         if hasattr(r, "_argmin_accum"):                   # VFDModelRunner
             out["argmin_fallback"] = int(r._argmin_accum)
             out["select_steps"] = int(r._select_accum)

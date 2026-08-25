@@ -47,6 +47,12 @@ def do_gen(args):
     """vLLM-generate responses; STREAM {index, prompt, generation, meta} rows to <out>.gen in
     chunks so RAM stays bounded for big prompt sets."""
     from vllm import LLM, SamplingParams
+
+    # Generation data must come from the same nucleus law as everything else.
+    import os as _os
+    from value_steer.nucleus_pin import pin_pytorch_nucleus
+    if _os.environ.get("VS_NUCLEUS_PIN", "1") != "0":
+        pin_pytorch_nucleus(strict=True)
     recs = dataset_loaders.load_prompts(args.domain, args.source, args.n)
     print(f"# gen: domain={args.domain} prompts={len(recs)} "
           f"samples_per_prompt={args.samples_per_prompt} model={args.model}", flush=True)

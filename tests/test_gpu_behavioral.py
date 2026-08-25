@@ -970,3 +970,189 @@ def test_capture_drain_rpc():
         assert llm.collective_rpc("vs_drain_dump")[0] == {}, "second drain should be empty"
     finally:
         _os.environ.pop("VFD_DUMP_HIDDEN", None)
+
+
+# ---------------------------------------------------------------------------
+# Additive-advantage conditioning (spec section 8 invariants, against a live model)
+# ---------------------------------------------------------------------------
+
+
+def _aac_llm(lam, head_path=None, top_p=0.9, **kw):
+    """util is deliberately tiny: the test model is ~125M params, and asking for 0.30 of an 80GB
+    card (23.8GB) makes these tests fail at engine init whenever the node is busy -- which on this
+    cluster is most of the time. That is contention, not a code fault, so do not ask for it."""
+    from vllm import LLM
+    return LLM(model=_MODEL, enforce_eager=True, gpu_memory_utilization=0.08,
+               max_model_len=256,
+               worker_cls="value_steer.worker.ValueSteerWorker",
+               worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
+               additional_config={"advantage": dict(
+                   {"enabled": True, "lam": lam, "deploy_top_p": top_p,
+                    "value_head_path": head_path, "strict": True}, **kw)})
+
+
+@requires_gpu_model
+def test_aac_runner_is_installed_and_lambda_zero_is_the_base_policy():
+    """Spec test 5: with lambda = 0 the tilt is the identity, so decoding must match base EXACTLY.
+
+    This is the cheapest end-to-end guard that the wrapper is wired in without changing anything
+    it should not: any accidental re-truncation or mis-centering would move the tokens.
+    """
+    from vllm import SamplingParams
+    prompts = ["The capital of France is", "Water boils at"]
+    sp = SamplingParams(temperature=0.0, max_tokens=12)
+
+    llm = _aac_llm(lam=0.0)
+    runner = _get_runner(llm)
+    assert type(runner).__name__ == "AdvantageModelRunner", \
+        f"advantage config did not select the runner (got {type(runner).__name__})"
+    got = [o.outputs[0].text for o in llm.generate(prompts, sp)]
+    stats = runner.advantage_stats()
+    _free_engine(llm)
+
+    from vllm import LLM as _LLM
+    base = _LLM(model=_MODEL, enforce_eager=True, gpu_memory_utilization=0.08, max_model_len=256)
+    want = [o.outputs[0].text for o in base.generate(prompts, sp)]
+    _free_engine(base)
+
+    assert got == want, f"lambda=0 must reproduce base decoding exactly:\n{got}\n{want}"
+    assert stats["lam"] == 0.0
+
+
+@requires_gpu_model
+def test_aac_centering_and_normalisation_on_live_logits():
+    """Spec tests 1-2 against the real model: for ANY head parameters, the advantage is centred
+    under the deployed pi and the tilted weights sum to h_lambda(x) with no renormalisation.
+
+    Run directly on the runner's own tilt inputs so it exercises the same warp the decoder uses --
+    a mismatch between the centering pi and the sampling pi is the failure this catches, and it is
+    invisible from the generated text.
+    """
+    import torch
+    from value_steer.advantage import centered_advantage, tilt_weights
+
+    llm = _aac_llm(lam=1.0, top_p=0.9)
+    runner = _get_runner(llm)
+    model = runner.model
+    hid = model.lm_head.weight.shape[1]
+
+    torch.manual_seed(0)
+    # WIDE batch on purpose: vLLM's top-p has a triton path that asserts per-row k/p,
+    # and a 4-row batch takes the fallback -- which hid exactly that bug once already.
+    hidden = torch.randn(512, hid, device=runner.device, dtype=torch.float32) * 0.2
+    # untilted logits straight from the frozen head, so the tilt is not applied twice
+    base = torch.nn.functional.linear(hidden, model.lm_head.weight.float())
+
+    pi = torch.softmax(runner._warp(base), dim=-1)
+    assert torch.allclose(pi.sum(-1), torch.ones(pi.shape[0], device=pi.device), atol=1e-4)
+    support = (pi > 0).sum(-1).float().mean()
+    assert support < pi.shape[-1], "top-p 0.9 must actually truncate the support"
+
+    f = torch.randn_like(pi) * 3.0                      # arbitrary 'head' output
+    a, _ = centered_advantage(f, pi)
+    assert float((pi * a).sum(-1).abs().max()) < 1e-3, "centering must hold for any f"
+
+    small = torch.randn_like(pi) * 1e-3                 # small enough to avoid the clipping regime
+    a_s, _ = centered_advantage(small, pi)
+    v_x = torch.full((pi.shape[0], 1), 0.5, device=pi.device)
+    for lam in (0.5, 1.0, 2.0):
+        w, clipped = tilt_weights(pi, a_s, v_x, lam)
+        h_x = 1.0 + (torch.exp(torch.tensor(lam)) - 1.0) * 0.5
+        assert torch.allclose(w.sum(-1), h_x.to(w.device).expand_as(w.sum(-1)), rtol=1e-3), \
+            f"weights must sum to h_lambda at lambda={lam}"
+        assert float(clipped.max()) == 0.0
+    _free_engine(llm)
+
+
+@requires_gpu_model
+def test_aac_truncation_consistency_has_teeth():
+    """Spec test 6: centre under a DIFFERENT truncation than the one sampled, and show the
+    centering identity demonstrably FAILS. Without this, test 2 passing proves nothing.
+
+    Asserted on the centering residual E_pi[A] directly rather than on the tilted-weight sum: the
+    weight sum can also deviate because of clipping, so a pass there would not prove the truncation
+    mismatch was what broke it. (An earlier version of this test also used advantages ~1e-3, which
+    put the deviation it was hunting for below its own tolerance.)
+    """
+    import torch
+    from value_steer.advantage import centered_advantage
+
+    llm = _aac_llm(lam=1.0, top_p=0.9)
+    runner = _get_runner(llm)
+    hid = runner.model.lm_head.weight.shape[1]
+    torch.manual_seed(1)
+    hidden = torch.randn(512, hid, device=runner.device, dtype=torch.float32) * 0.2
+    base = torch.nn.functional.linear(hidden, runner.model.lm_head.weight.float())
+
+    pi_served = torch.softmax(runner._warp(base), dim=-1)      # top-p 0.9, as deployed
+    runner._top_p = 0.5                                        # a genuinely tighter nucleus
+    pi_centre = torch.softmax(runner._warp(base), dim=-1)
+    runner._top_p = 0.9
+    n_served = int((pi_served > 0).sum())
+    n_centre = int((pi_centre > 0).sum())
+    assert n_centre < n_served, f"supports must differ ({n_centre} vs {n_served})"
+
+    f = torch.randn_like(pi_served)                            # scale ~1: the deviation is visible
+    a_wrong, _ = centered_advantage(f, pi_centre)
+
+    ok = float((pi_centre * a_wrong).sum(-1).abs().max())
+    broken = float((pi_served * a_wrong).sum(-1).abs().max())
+    assert ok < 1e-4, f"centering must hold under the distribution it was computed against ({ok})"
+    assert broken > 1e-2, (
+        f"centering under top-p 0.5 while sampling top-p 0.9 left the residual at {broken}: the "
+        f"truncation-consistency check has no teeth, so test 2 proves nothing")
+    _free_engine(llm)
+
+
+@requires_gpu_model
+def test_aac_running_value_actually_accumulates():
+    """V is accumulated, never re-predicted (spec invariant 3), so it must ADVANCE as tokens are
+    committed. This is the failure the other AAC tests cannot see: with the commit hook missing,
+    V stays pinned at c for the whole trajectory, yet decoding still differs from base (h_lambda is
+    constant but A(x,a) still varies per candidate) -- so the method looks alive while being inert.
+    """
+    from vllm import SamplingParams
+    llm = _aac_llm(lam=1.5, head_path=None)
+    runner = _get_runner(llm)
+    # a head is required for the tilt; without one the runner passes through by design
+    if runner._head is None:
+        _free_engine(llm)
+        pytest.skip("no advantage head configured for this run")
+    llm.generate(["Tell me about the weather today, in detail:"],
+                 SamplingParams(temperature=1.0, top_p=1.0, max_tokens=24))
+    st = runner.advantage_stats()
+    _free_engine(llm)
+    assert st["commits"] > 0, (
+        "no realized increments were committed: execute_model's accumulation hook never fired, so "
+        "V never leaves c and the head is inert")
+    assert st["mean_abs_v_drift"] > 0.0, (
+        f"V never moved from c across {st['commits']} commits -- the increment is identically zero")
+
+
+@requires_gpu_model
+def test_aac_prompt_region_is_accumulated_at_serve_time():
+    """V(x_t0) must be c + sum_{t<t0} A, not c (spec 3).
+
+    Training accumulates across the prompt, so serving from a bare c is a train/deploy mismatch on
+    the starting value -- and it is invisible from the output text, because decoding still differs
+    from base either way. The observable is that V at the FIRST generated token depends on the
+    prompt: two different prompts must seed different values.
+    """
+    from vllm import SamplingParams
+    llm = _aac_llm(lam=1.5, head_path=None)
+    runner = _get_runner(llm)
+    if runner._head is None or not runner._trained_prompt_region:
+        _free_engine(llm)
+        pytest.skip("needs a head trained with the prompt region")
+    llm.generate(["How do I bake bread from scratch, step by step?",
+                  "Explain the causes of the French revolution."],
+                 SamplingParams(temperature=1.0, top_p=1.0, max_tokens=8))
+    st = runner.advantage_stats()
+    _free_engine(llm)
+    assert st["serve_prompt_region"], "serve-side accumulation should default on"
+    assert st["prompt_seeded_requests"] >= 2, (
+        f"only {st['prompt_seeded_requests']} requests seeded from their prompt -- the prefill "
+        f"hidden states were not reached, so V still starts at c")
+    assert st["mean_abs_prompt_v"] > 0.0, (
+        "V(x_t0) equals c for every prompt: the prompt advantages summed to exactly zero, so the "
+        "prompt region contributes nothing at serve time")

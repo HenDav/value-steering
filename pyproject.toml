@@ -71,6 +71,7 @@ value_steer = ["py.typed", "validated_versions.json"]
 [tool.pytest.ini_options]
 markers = [
     "gpu: behavioral tests that require a CUDA device and a small model (skipped otherwise)",
+    "slow: end-to-end runs that spawn a training subprocess",
 ]
 
 [tool.ruff]

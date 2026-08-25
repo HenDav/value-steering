@@ -38,7 +38,7 @@ from torch.utils.data import DataLoader
 
 from value_steer import calibration
 from value_steer.train_probe import (
-    FeatureCacheDataset, VocabFeatureCollator, realized_token_logits,
+    enable_tf32_matmul, FeatureCacheDataset, VocabFeatureCollator, realized_token_logits,
     save_probe_checkpoint, vocab_probe_loss_realized, vocab_td_loss,
 )
 from value_steer.value_probe import DEFAULT_SPEC, VocabValueHead, load_vocab_value_head
@@ -114,7 +114,7 @@ def do_train(args):
     best, bad, best_state, step = float("inf"), 0, None, 0
     for epoch in range(args.epochs):
         head.train(); run, nb = 0.0, 0
-        for feats, toks, attn, labels in train_ld:
+        for feats, toks, _pi_idx, _pi_p, attn, labels in train_ld:
             feats, toks, attn, labels = (feats.to(device), toks.to(device), attn.to(device), labels.to(device))
             opt.zero_grad()
             loss = batch_loss(feats, toks, attn, labels)
@@ -126,7 +126,7 @@ def do_train(args):
             run += float(loss.detach()); nb += 1
         head.eval(); vtot, vn = 0.0, 0
         with torch.no_grad():
-            for feats, toks, attn, labels in val_ld:
+            for feats, toks, _pi_idx, _pi_p, attn, labels in val_ld:
                 feats, toks, attn, labels = (feats.to(device), toks.to(device), attn.to(device), labels.to(device))
                 vtot += float(batch_loss(feats, toks, attn, labels)); vn += 1
         vloss = vtot / max(vn, 1)
@@ -200,7 +200,10 @@ def main():
     ap.add_argument("--calibrate", action="store_true", help="train: also write ĉ(α) into the sidecar")
     ap.add_argument("--cal-tau", type=float, default=0.05)
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85")
+    ap.add_argument("--fp32-matmul", action="store_true",
+                    help="disable TF32 matmul (see train_probe.enable_tf32_matmul)")
     args = ap.parse_args()
+    enable_tf32_matmul(not args.fp32_matmul)
     if args.phase == "train":
         if not args.out:
             ap.error("--out is required for --phase train")

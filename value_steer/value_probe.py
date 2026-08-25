@@ -138,7 +138,21 @@ class VocabValueHead(nn.Module):
         self.hidden_size = int(hidden_size)
         self.arch = arch
         self.rank = None if rank is None else int(rank)
-        if arch == "mlp":
+        if arch == "mlp" and self.rank is not None:
+            # BOTTLENECKED MLP: the rank-r bilinear with a nonlinearity inserted, and nothing
+            # else changed. Same parameter count (2 x H x r), same shape, so comparing the two
+            # isolates the NONLINEARITY at matched capacity -- which the full-width mlp cannot,
+            # since it differs from the linear map in both respects at once (50.34M vs 16.78M).
+            # Zero-init the second layer so the head starts as an exact no-op, matching the
+            # bilinear convention.
+            self.net = nn.Sequential(
+                nn.Linear(hidden_size, self.rank, bias=False),
+                nn.Tanh(),
+                nn.Linear(self.rank, hidden_size, bias=False),
+            ).to(torch.float32)
+            nn.init.normal_(self.net[0].weight, std=1.0 / (hidden_size ** 0.5))
+            nn.init.zeros_(self.net[2].weight)
+        elif arch == "mlp":
             # Mirrors ValueHead.net but with an H-wide final layer (per-vocab, not scalar).
             self.net = nn.Sequential(
                 nn.Linear(hidden_size, hidden_size),
@@ -176,11 +190,21 @@ class VocabValueHead(nn.Module):
 
 
 def _vocab_arch_from_state(state: dict) -> tuple[str, int | None]:
-    """Infer (arch, rank) from a saved `.net` state dict so checkpoints are self-describing:
-    an MLP carries biases ('0.bias'); a low-rank bilinear has two weightless layers ('1.weight',
-    rank = rows of '0.weight'); a full bilinear is a single weightless H->H map."""
+    """Infer (arch, rank) from a saved `.net` state dict so checkpoints are self-describing.
+
+    Four shapes, and the order matters because the tests overlap:
+      full mlp          carries biases                      -> '0.bias'
+      bottlenecked mlp  Linear->Tanh->Linear, no bias        -> '2.weight' (Tanh occupies index 1)
+      low-rank bilinear Linear->Linear, no bias              -> '1.weight', rank = rows of '0.weight'
+      full bilinear     one weightless H->H map              -> neither
+
+    The bottlenecked case must be tested BEFORE the low-rank one and after the bias check: it has
+    no bias and no '1.weight', so without its own branch it fell through to "full bilinear" and
+    the strict load raised on a shape mismatch."""
     if "0.bias" in state:
         return "mlp", None
+    if "2.weight" in state:
+        return "mlp", int(state["0.weight"].shape[0])        # H -> r -> H with a nonlinearity
     if "1.weight" in state:
         return "bilinear", int(state["0.weight"].shape[0])   # Bᵀ maps H -> r, so rows = r
     return "bilinear", None
@@ -199,3 +223,28 @@ def load_vocab_value_head(path: str, hidden_size: int, device=None, arch: str | 
     head.eval()
     head.requires_grad_(False)
     return head
+
+
+def load_advantage_head(path: str, device=None):
+    """Load the additive-advantage head written by scripts/train_advantage.py -> (head, c).
+
+    Deliberately NOT `load_vocab_value_head`, which takes `hidden_size` as an argument and expects
+    the file to BE a bare `.net` state_dict. The advantage checkpoint is a WRAPPER dict that carries
+    its own `hidden_size`/`arch`/`rank` plus the learned scalar intercept `c` (the prompt-value
+    origin, spec section 3), so it is self-describing and the two formats must not be confused --
+    passing one to the other's loader fails at load time, which is how this was caught.
+    """
+    if device is None:
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+    ck = torch.load(path, map_location=device, weights_only=False)
+    if not isinstance(ck, dict) or "state_dict" not in ck or "hidden_size" not in ck:
+        raise ValueError(
+            f"{path} is not an advantage checkpoint (expected keys 'state_dict' and 'hidden_size'; "
+            f"got {sorted(ck)[:8] if isinstance(ck, dict) else type(ck).__name__}). A bare "
+            f"VocabValueHead state_dict belongs to load_vocab_value_head instead.")
+    head = VocabValueHead(int(ck["hidden_size"]), arch=ck.get("arch") or "mlp",
+                          rank=ck.get("rank")).to(device)
+    head.net.load_state_dict(ck["state_dict"])
+    head.eval()
+    head.requires_grad_(False)
+    return head, float(ck.get("c", 0.0))

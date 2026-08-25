@@ -37,6 +37,8 @@ from __future__ import annotations
 
 import math
 
+import os
+
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
@@ -65,6 +67,28 @@ class VocabVFDModelRunner(GPUModelRunner):
         # off-distribution tokens are ALWAYS masked and the filter cannot commit the rare tokens the
         # monitor flags. 0.0 = disabled. Set floor with threshold>=1 for a floor-only (no-Q) ablation.
         self.base_prob_floor: float = float(cfg.get("base_prob_floor", 0.0))
+        # TRUNCATION CONTROL (mechanism test for the kernel headline). When `runner_top_p` is set the
+        # runner performs the ENTIRE warp -- floor, then nucleus -- and requests must be issued with
+        # top_p=1.0 so vLLM's sampler does not warp a second time. `truncate_boundary` then drops the
+        # single token whose inclusive cumulative mass first reaches top_p, which is exactly what
+        # vLLM's triton kernel does relative to its pytorch one. Doing it here rather than by kernel
+        # choice makes the narrowing an explicit, auditable decoding law instead of a dispatch
+        # accident, and keeps the arms independent of which kernel the sampler would have used.
+        self.runner_top_p: float = float(cfg.get("runner_top_p", 0.0))
+        self.truncate_boundary: bool = bool(cfg.get("truncate_boundary", False))
+        if self.truncate_boundary and self.runner_top_p <= 0.0:
+            raise ValueError("truncate_boundary requires runner_top_p (the nucleus whose boundary "
+                             "token is dropped); set it and issue requests with top_p=1.0")
+        # Support-nesting audit (off by default: it costs one extra [R,V] sort per step). The
+        # deployed nucleus is applied by vLLM's sampler, not here, so its top_p must be supplied.
+        self._nesting_audit = os.environ.get("VS_NESTING_AUDIT", "0") not in ("0", "", "false")
+        self._audit_top_p = float(os.environ.get("SAFETY_TOP_P", "0.9"))
+        self._nest_rows = self._nest_viol = self._nest_viol_tokens = 0
+        self._hist_coll = [0] * 33
+        self._hist_dep = [0] * 33
+        self._trunc_rows = 0
+        self._q_masked_rows = 0
+        self._q_masked_tokens = 0
 
         hidden = self.model_config.get_hidden_size()
         if (p := cfg.get("value_head_path")):
@@ -135,8 +159,83 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._surv_rare_rows += int(((base_p * safe).sum(dim=1) < 0.10).sum())
         self._mode_masked_rows += int((~safe.gather(1, base_p.argmax(dim=1, keepdim=True)).squeeze(1)).sum())
         self._no_survivor_rows += int((~safe.any(dim=1)).sum())
+        # INTERVENTION RATE, the x-axis for the power analysis: rows where the Q head actually
+        # removed something. Counted against the FLOOR-SURVIVING set so the floor's own masking is
+        # not miscounted as an intervention -- below-floor tokens had z forced to +inf above, and
+        # attributing those to the head would make the rate ~1 at every alpha and carry no signal.
+        if self.base_prob_floor > 0.0:
+            q_removed = (~safe) & (base_p >= self.base_prob_floor)
+        else:
+            q_removed = ~safe
+        self._q_masked_rows += int(q_removed.any(dim=1).sum())
+        self._q_masked_tokens += int(q_removed.sum())
+        if self._nesting_audit:
+            self._audit_nesting(base_p, safe)
         mask_unsafe_logits(logits, z, thr)
+        if self.runner_top_p > 0.0:
+            self._runner_nucleus(logits)
         self._mask_fired += 1
+
+    @torch.no_grad()
+    def _runner_nucleus(self, logits) -> None:
+        """In-place nucleus over the ALREADY floored/masked logits, with an optional boundary drop.
+
+        keep = exclusive cumulative mass < top_p is the standard nucleus (smallest set whose
+        INCLUSIVE mass reaches top_p) and matches vLLM's pytorch kernel exactly (measured: 0/10000
+        rows differing on real floored logits). `truncate_boundary` additionally removes the last
+        kept token, reproducing the triton kernel's behaviour as a deliberate law.
+
+        The row guard is NOT optional: on a row whose top token already carries >= top_p, the
+        nucleus is a single token and dropping it would empty the row, which the sampler turns into
+        NaN. Triton keeps max(1, n-1) for the same reason, so the guard is part of the emulation,
+        not a deviation from it."""
+        q = torch.softmax(logits.float(), dim=-1)
+        srt, order = torch.sort(q, dim=-1, descending=True)
+        keep = (torch.cumsum(srt, dim=-1) - srt) < self.runner_top_p
+        if self.truncate_boundary:
+            n = keep.sum(dim=1, keepdim=True)
+            last = torch.zeros_like(keep).scatter_(
+                1, (n - 1).clamp_min(0), True)
+            keep = keep & ~(last & (n > 1))          # never empty a row
+        m = torch.zeros_like(keep).scatter_(1, order, keep)
+        logits.masked_fill_(~m, float("-inf"))
+        self._trunc_rows += int(logits.shape[0])
+
+    @torch.no_grad()
+    def _audit_nesting(self, base_p, safe):
+        """Is supp(pi_deploy) contained in supp(pi_collect)? LOGGED, NOT ASSUMED -- and it is not
+        automatic.
+
+        collection:  nucleus_p( pi_base | pi_base >= floor )                 [row-guarded]
+        deployment:  nucleus_p( pi_base | pi_base >= floor, Q-safe )         [same guard]
+
+        The Q filter removes tokens BEFORE the nucleus, so the nucleus renormalises over a smaller
+        set and can ADMIT a token the collection nucleus excluded. Concretely, floored
+        {a:.95, b:.03, c:.02} gives collection support {a}; masking a leaves {b:.6, c:.4} and the
+        deployed support is {b,c}, disjoint from it. That happens exactly when the base MODE is
+        masked, which this runner already counts as frac_rows_base_mode_masked -- so a nonzero
+        violation rate is an expected regime, not necessarily config drift. Both are reported."""
+        p = base_p
+        if self.base_prob_floor > 0.0:
+            below = p < self.base_prob_floor
+            below &= ~below.all(dim=1, keepdim=True)
+            p = p.masked_fill(below, 0.0)
+
+        def nucleus(q):
+            q = q / q.sum(dim=1, keepdim=True).clamp_min(1e-30)
+            srt, order = torch.sort(q, dim=-1, descending=True)
+            keep = (torch.cumsum(srt, dim=-1) - srt) < self._audit_top_p
+            return torch.zeros_like(q, dtype=torch.bool).scatter_(1, order, keep) & (q > 0)
+
+        coll = nucleus(p)
+        dep = nucleus(p * safe)
+        viol = (dep & ~coll).any(dim=1)
+        self._nest_rows += int(dep.shape[0])
+        self._nest_viol += int(viol.sum())
+        self._nest_viol_tokens += int((dep & ~coll).sum())
+        for n, acc in ((coll.sum(dim=1), self._hist_coll), (dep.sum(dim=1), self._hist_dep)):
+            for v in n.tolist():
+                acc[min(int(v), len(acc) - 1)] += 1
 
     def filter_stats(self) -> dict:
         """Decode-time OOD monitor summary. `mean_surviving_base_mass` near 1 == the filter keeps the
@@ -151,4 +250,18 @@ class VocabVFDModelRunner(GPUModelRunner):
             "frac_rows_rare_safe_set": self._surv_rare_rows / n,      # surviving base mass < 0.10
             "frac_rows_base_mode_masked": self._mode_masked_rows / n,
             "frac_rows_no_survivor": self._no_survivor_rows / n,      # argmin-safest fallback rate
+            "frac_rows_q_intervened": self._q_masked_rows / n,        # THE intervention rate vs alpha
+            "q_masked_tokens": self._q_masked_tokens,
+            **({} if not self._nesting_audit else {
+                "nesting_rows": self._nest_rows,
+                "nesting_violations": self._nest_viol,
+                "nesting_violation_rate": self._nest_viol / max(1, self._nest_rows),
+                "nesting_violating_tokens": self._nest_viol_tokens,
+                "support_hist_collect": self._hist_coll,
+                "support_hist_deploy": self._hist_dep,
+                "audit_top_p": self._audit_top_p,
+                "runner_top_p": self.runner_top_p,
+                "truncate_boundary": self.truncate_boundary,
+                "trunc_rows": self._trunc_rows,
+            }),
         }

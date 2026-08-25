@@ -175,7 +175,8 @@ def lambda_return_targets(boot, labels, trans_mask, lam, gamma=1.0):
 
 
 def td_lambda_loss(pred_logits, boot, labels, trans_mask, *, lam, gamma=1.0,
-                   loss_name="focal", coh_weight=0.1, alpha_pos=0.7, focal_gamma=1.0):
+                   loss_name="focal", coh_weight=0.1, alpha_pos=0.7, focal_gamma=1.0,
+                   row_mass="length"):
     """One loss for BOTH head kinds: regress the predicted per-transition logit onto the
     lambda-return target. `pred_logits` [B,T] is the head's logit at each transition (for the
     per-vocab Q head: the REALIZED action's logit; for the scalar V head: the state value), `boot`
@@ -193,7 +194,17 @@ def td_lambda_loss(pred_logits, boot, labels, trans_mask, *, lam, gamma=1.0,
     else:
         raise ValueError(f"unknown loss_name: {loss_name}")
     m = trans_mask.float()
-    loss = ((per * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)).mean()
+    if row_mass == "length":
+        # Per-trajectory mean then batch mean: w_t = 1/L_i, so every trajectory carries TOTAL design
+        # mass 1 regardless of length. This is the shipped objective.
+        loss = ((per * m).sum(dim=1) / m.sum(dim=1).clamp_min(1.0)).mean()
+    elif row_mass == "unit":
+        # Every ROW carries mass 1: total design mass is #rows, not #trajectories. Same estimand,
+        # ~L_bar x more certificate mass, at the cost of letting long trajectories dominate the fit.
+        # Priced as an arm rather than assumed either way.
+        loss = (per * m).sum() / m.sum().clamp_min(1.0)
+    else:
+        raise ValueError(f"unknown row_mass {row_mass!r} (expected 'length' or 'unit')")
     if coh_weight:
         loss = loss + coh_weight * td_coherence_loss(pred_logits, trans_mask)
     return loss
@@ -326,7 +337,7 @@ class FeatureCacheDataset(Dataset):
     (the OS pages the memmap), so big datasets are supported natively. Yields
     {features[Li,H], prompt_len, label}."""
 
-    def __init__(self, cache_dir: str, split: str | None = None):
+    def __init__(self, cache_dir: str, split: str | None = None, pi_topk: bool = False):
         with open(os.path.join(cache_dir, "meta.json"), encoding="utf-8") as f:
             meta = json.load(f)
         self.H = int(meta["H"])
@@ -353,6 +364,31 @@ class FeatureCacheDataset(Dataset):
         tp = os.path.join(cache_dir, "toks.i32")
         self._toks = (np.memmap(tp, dtype=np.int32, mode="r", shape=(int(meta["total_rows"]),))
                       if os.path.exists(tp) else None)
+        # Optional precomputed top-K of pi, row-aligned with feats.f16 (scripts/precompute_pi_topk.py).
+        # pi = softmax(unembed @ feats) depends only on FROZEN tensors, so it is identical on every
+        # batch of every epoch of every cell -- caching it removes one [BN,H]x[H,V] matmul and the
+        # softmax from the per-vocab bootstrap. Requested explicitly: a missing table is an error,
+        # never a silent fall back to recomputing it.
+        self._pi_idx = self._pi_p = None
+        self.pi_k = None
+        if pi_topk:
+            mp = os.path.join(cache_dir, "pi_topk.json")
+            if not os.path.exists(mp):
+                raise FileNotFoundError(
+                    f"{cache_dir} has no pi_topk.json -- run scripts/precompute_pi_topk.py on this "
+                    f"cache first, or drop --pi-topk")
+            with open(mp, encoding="utf-8") as f:
+                pm = json.load(f)
+            self.pi_k = int(pm["k"])
+            if int(pm["total_rows"]) != int(meta["total_rows"]):
+                raise ValueError(
+                    f"pi_topk.json has {pm['total_rows']} rows but the cache has "
+                    f"{meta['total_rows']} -- the table was built for a different cache")
+            rows = (int(meta["total_rows"]), self.pi_k)
+            self._pi_idx = np.memmap(os.path.join(cache_dir, "pi_topk_idx.i32"),
+                                     dtype=np.int32, mode="r", shape=rows)
+            self._pi_p = np.memmap(os.path.join(cache_dir, "pi_topk_p.f16"),
+                                   dtype=np.float16, mode="r", shape=rows)
 
     def __len__(self):
         return len(self.index)
@@ -364,6 +400,10 @@ class FeatureCacheDataset(Dataset):
                 "label": float(r["label"])}
         if self._toks is not None:
             item["tokens"] = torch.from_numpy(np.array(self._toks[r["offset"]: r["offset"] + r["length"]]))
+        if self._pi_idx is not None:
+            sl = slice(r["offset"], r["offset"] + r["length"])
+            item["pi_idx"] = torch.from_numpy(np.array(self._pi_idx[sl]))
+            item["pi_p"] = torch.from_numpy(np.array(self._pi_p[sl]))
         return item
 
 
@@ -404,8 +444,19 @@ class VocabFeatureCollator:
             padded[i, :li] = f
             tok_pad[i, :li] = t.to(torch.long)
             attn[i, :li] = 1
+        # Always a 6-tuple so callers have ONE shape to unpack; the pi entries are None unless the
+        # dataset was opened with pi_topk=True. Padded positions are masked by attn downstream.
+        pi_idx = pi_p = None
+        if "pi_idx" in batch[0]:
+            K = batch[0]["pi_idx"].shape[1]
+            pi_idx = torch.zeros((B, Lmax, K), dtype=torch.long)
+            pi_p = torch.zeros((B, Lmax, K), dtype=torch.float16)
+            for i, b in enumerate(batch):
+                li = lens[i]
+                pi_idx[i, :li] = b["pi_idx"].to(torch.long)
+                pi_p[i, :li] = b["pi_p"]
         labels = torch.tensor([b["label"] for b in batch], dtype=torch.float)
-        return padded, tok_pad, attn, labels
+        return padded, tok_pad, pi_idx, pi_p, attn, labels
 
 
 # --------------------------------------------------------------------------- #
@@ -567,3 +618,84 @@ def resolve_threshold(cfg: dict, default: float = 0.5) -> float:
         if st is not None:
             return float(st)
     return float(default)
+
+
+class ThreadBatchLoader:
+    """Batch iterator that assembles batches in background THREADS, not worker processes.
+
+    The feature cache is an np.memmap, so building a batch is page-fault + memcpy work that
+    releases the GIL; threads overlap it with GPU compute exactly as DataLoader workers would,
+    but without routing 210MB tensors through /dev/shm. That matters because the process-based
+    loader failed two different ways on this cluster: the default file_descriptor strategy hit
+    "could not unlink the shared memory file ... ENOENT" mid-epoch, and file_system sharing then
+    hit "unable to open shared memory object" when multiprocessing's resource_tracker cleaned up
+    files belonging to sibling training processes. Threads have no shared-memory surface at all.
+
+    Order is preserved and at most `threads * prefetch` batches are ever in flight, so peak host
+    memory is bounded regardless of dataset size.
+    """
+
+    def __init__(self, dataset, batch_size, collate_fn, shuffle=False,
+                 threads=4, prefetch=2, seed=0):
+        self.ds = dataset
+        self.bs = int(batch_size)
+        self.collate = collate_fn
+        self.shuffle = bool(shuffle)
+        self.threads = max(1, int(threads))
+        self.prefetch = max(1, int(prefetch))
+        self.seed = int(seed)
+        self._epoch = 0
+
+    def __len__(self):
+        return (len(self.ds) + self.bs - 1) // self.bs
+
+    def __iter__(self):
+        import numpy as np
+        from collections import deque
+        from concurrent.futures import ThreadPoolExecutor
+
+        order = np.arange(len(self.ds))
+        if self.shuffle:
+            np.random.default_rng(self.seed + self._epoch).shuffle(order)
+        self._epoch += 1
+        batches = iter([order[i:i + self.bs] for i in range(0, len(order), self.bs)])
+
+        def build(rows):
+            return self.collate([self.ds[int(j)] for j in rows])
+
+        with ThreadPoolExecutor(max_workers=self.threads) as ex:
+            inflight = deque()
+            for _ in range(self.threads * self.prefetch):
+                nxt = next(batches, None)
+                if nxt is None:
+                    break
+                inflight.append(ex.submit(build, nxt))
+            while inflight:
+                fut = inflight.popleft()
+                nxt = next(batches, None)
+                if nxt is not None:
+                    inflight.append(ex.submit(build, nxt))
+                yield fut.result()
+
+
+def enable_tf32_matmul(enabled: bool = True) -> bool:
+    """Use tensor-core TF32 for fp32 matmuls in the training paths. Returns what was set.
+
+    PyTorch defaults `matmul.allow_tf32` to False, which runs these matmuls at full fp32 -- but
+    BOTH operands of every matmul here were stored as fp16: the feature cache (`feats.f16`,
+    `meta.json` dtype float16) and the unembedding (`unembed.pt`, saved fp16 by
+    worker_extension.vs_unembed). Casting them up to fp32 at load does not recover information, so
+    an fp32 matmul computes 23 mantissa bits of product from operands carrying 10.
+
+    TF32 keeps those same 10 mantissa bits and the full fp32 exponent, and accumulates in fp32.
+    Measured on the real shapes: TF32-vs-fp32 differs by 4.4e-06 relative, while perturbing an
+    input by a single fp16 ulp -- noise the cache already contains -- moves the result 5.3e-04,
+    i.e. ~120x more. So the change is far inside the quantisation already on disk, and heads
+    trained either way stay comparable. On the per-vocab bootstrap it is ~5.8x faster.
+
+    Explicit rather than ambient: every trainer calls this, and each exposes --fp32-matmul to turn
+    it off for an exact-fp32 comparison.
+    """
+    torch.backends.cuda.matmul.allow_tf32 = bool(enabled)
+    torch.backends.cudnn.allow_tf32 = bool(enabled)
+    return bool(enabled)
