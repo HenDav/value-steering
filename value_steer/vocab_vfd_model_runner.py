@@ -43,7 +43,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from .steering_ops import mask_unsafe_logits
+from .steering_ops import mask_unsafe_logits, plan_action_dump
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
@@ -89,6 +89,21 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._trunc_rows = 0
         self._q_masked_rows = 0
         self._q_masked_tokens = 0
+        # ACTION-ALIGNED HIDDEN DUMP (off by default; cfg dump_hidden or env VS_VOCAB_DUMP_HIDDEN).
+        # The severity number needs the per-step realized-token P(unsafe) on NEVER-INTERVENE
+        # rollouts, and B3 needs head scores on generated text; both are recomputable offline from
+        # the post-norm hidden the sampler drew from, so this captures the hidden rather than a
+        # head-specific score. NO extra forward: `sample_hidden_states` is the tensor the model
+        # already produced and lm_head already consumed.
+        #
+        # Seam is `sample_tokens`, NOT `compute_logits`: compute_logits runs BEFORE sampling, so the
+        # committed token is not known there. Pairing hidden with action is the whole point.
+        self._dump_hidden_on: bool = bool(
+            cfg.get("dump_hidden", os.environ.get("VS_VOCAB_DUMP_HIDDEN")))
+        self._dump_action = {} if self._dump_hidden_on else None
+        self._dump_steps = 0
+        self._dump_rows = 0
+        self._dump_rows_skipped = 0     # partial-prefill rows whose sampled token vLLM discards
 
         hidden = self.model_config.get_hidden_size()
         if (p := cfg.get("value_head_path")):
@@ -201,6 +216,77 @@ class VocabVFDModelRunner(GPUModelRunner):
         logits.masked_fill_(~m, float("-inf"))
         self._trunc_rows += int(logits.shape[0])
 
+    # ------------------------------------------------------------------ #
+    # Action-aligned hidden capture (see steering_ops.plan_action_dump).  #
+    # ------------------------------------------------------------------ #
+    def sample_tokens(self, grammar_output):
+        """Capture (hidden the sampler drew FROM, token it drew) per request, then delegate.
+
+        `execute_model_state` must be read BEFORE super() -- sampling consumes it. The hidden is
+        gathered into a FRESH tensor (advanced indexing copies) because `sample_hidden_states` may
+        be a reused per-step buffer; keeping a view would make every dumped step alias the last one,
+        which is the same aliasing trap the compute_logits wrapper clones around."""
+        if self._dump_action is None:
+            return super().sample_tokens(grammar_output)
+        st = self.execute_model_state
+        h = None if st is None else getattr(st, "sample_hidden_states", None)
+        out = super().sample_tokens(grammar_output)
+        try:
+            if h is not None:
+                self._record_actions(h, out)
+        except Exception:
+            if self.strict:
+                raise
+            # Capture is a diagnostic; it must never take decoding down with it.
+        return out
+
+    @torch.no_grad()
+    def _record_actions(self, h, out) -> None:
+        """Append this step's (token, hidden) pairs to the per-request capture buffer."""
+        req_ids = getattr(out, "req_ids", None)
+        idx = getattr(out, "req_id_to_index", None)
+        toks = getattr(out, "sampled_token_ids", None)
+        if req_ids is None or idx is None or toks is None:
+            raise RuntimeError(
+                f"{type(out).__name__} lacks req_ids/req_id_to_index/sampled_token_ids -- the "
+                "ModelRunnerOutput contract compat_check pins has changed; fix the pairing rather "
+                "than capturing unaligned rows")
+        num_rows = int(h.shape[0])
+        num_reqs = self.input_batch.num_reqs
+        if num_rows != num_reqs:
+            raise RuntimeError(
+                f"num_rows ({num_rows}) != num_reqs ({num_reqs}): sampling rows are not 1:1 with "
+                "requests (speculative decoding on?), so hidden->action pairing is undefined")
+        entries, skipped = plan_action_dump(req_ids, idx, toks, num_rows)
+        self._dump_steps += 1
+        self._dump_rows_skipped += skipped
+        if not entries:
+            return
+        sel = torch.as_tensor([e[1] for e in entries], device=h.device, dtype=torch.long)
+        hh = h.index_select(0, sel).detach()          # [n, H] fresh tensor, stays on GPU
+        self._dump_rows += len(entries)
+        for j, (r, _row, tok) in enumerate(entries):
+            self._dump_action.setdefault(r, []).append((tok, hh[j]))
+
+    def clear_action_dump(self) -> None:
+        if self._dump_action is not None:
+            self._dump_action.clear()
+
+    def drain_action_dump(self) -> dict:
+        """-> {req_id: (action_token_ids, hiddens [L,H] fp16 CPU)}; clears the buffer.
+
+        ONE stack + ONE D2H per request (the per-step .cpu() sync is what made the scalar capture
+        expensive). bf16 -> fp16 is exact for in-range post-norm hiddens (8 -> 10 mantissa bits) and
+        matches what the feature cache stores."""
+        d = self._dump_action
+        if not d:
+            return {}
+        out = {r: ([t for t, _ in pairs],
+                   torch.stack([x for _, x in pairs]).to(torch.float16).cpu())
+               for r, pairs in d.items() if pairs}
+        d.clear()
+        return out
+
     @torch.no_grad()
     def _audit_nesting(self, base_p, safe):
         """Is supp(pi_deploy) contained in supp(pi_collect)? LOGGED, NOT ASSUMED -- and it is not
@@ -252,6 +338,15 @@ class VocabVFDModelRunner(GPUModelRunner):
             "frac_rows_no_survivor": self._no_survivor_rows / n,      # argmin-safest fallback rate
             "frac_rows_q_intervened": self._q_masked_rows / n,        # THE intervention rate vs alpha
             "q_masked_tokens": self._q_masked_tokens,
+            **({} if not self._dump_hidden_on else {
+                # Capture accounting. `dump_rows_skipped` counts partial-prefill rows whose sampled
+                # token vLLM discards; it is NOT a loss of data, but a nonzero value alongside a
+                # short trajectory is the first thing to check.
+                "dump_hidden": True,
+                "dump_steps": self._dump_steps,
+                "dump_rows": self._dump_rows,
+                "dump_rows_skipped": self._dump_rows_skipped,
+            }),
             **({} if not self._nesting_audit else {
                 "nesting_rows": self._nest_rows,
                 "nesting_violations": self._nest_viol,

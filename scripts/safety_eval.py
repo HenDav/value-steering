@@ -71,11 +71,22 @@ def do_gen(tag):
     from value_steer.nucleus_pin import pin_pytorch_nucleus, provenance as _nucleus_prov
     # VS_NUCLEUS_PIN=0 exists ONLY for the 0f A/B that measures what the kernel change does. It is
     # not a fallback: any run with it unset gets the pinned kernel, and the sidecar records which.
+    _pinned_arm = os.environ.get("VS_NUCLEUS_PIN", "1") != "0"
     _npin = (pin_pytorch_nucleus(strict=True)
-             if os.environ.get("VS_NUCLEUS_PIN", "1") != "0"
+             if _pinned_arm
              else {"nucleus_kernel": "UNPINNED (vllm dispatch, triton at batch>=8)",
                    "probe_tokens_kept": {"pinned": None, "pytorch": None, "triton": None},
                    "probe_separates_kernels": None})
+    # DISPATCH COUNTER (unpinned arm only). The unpinned law is not "triton": apply_top_k_top_p
+    # routes on logits.shape[0] >= 8, i.e. on scheduler occupancy, so ramp-up, the tail, and any
+    # low-occupancy step fall back to pytorch. The severity number must be stated against the
+    # MEASURED mixture, never an assumed pure-triton law -- so count it rather than assume it.
+    # Instrumenting a pinned arm would measure the pin, so nucleus_pin refuses; we do not ask.
+    if not _pinned_arm and os.environ.get("VS_COUNT_DISPATCH", "1") != "0":
+        from value_steer.nucleus_pin import instrument_dispatch
+        instrument_dispatch()
+        print("# nucleus: dispatch counter installed (unpinned arm; law is a scheduler-weighted "
+              "triton/pytorch MIXTURE)", flush=True)
     print(f"# nucleus: {_npin['nucleus_kernel']} (probe kept "
           f"pinned={_npin['probe_tokens_kept']['pinned']} "
           f"pytorch={_npin['probe_tokens_kept']['pytorch']} "
@@ -142,6 +153,13 @@ def do_gen(tag):
                      "arch": os.environ.get("VOCAB_ARCH") or None}   # None -> loader infers from checkpoint
         if floor > 0:
             vocab_cfg["base_prob_floor"] = floor
+        # ACTION-ALIGNED HIDDEN CAPTURE (VS_VOCAB_DUMP_HIDDEN=1). Needed by the severity number
+        # (per-step realized-token P(unsafe) on never-intervene rollouts) and by head-scored
+        # best-of-k. Costs GPU memory that grows with tokens generated, so it is opt-in.
+        if os.environ.get("VS_VOCAB_DUMP_HIDDEN", "0") == "1":
+            vocab_cfg["dump_hidden"] = True
+            print(f"# gen {tag}: action-aligned hidden capture ON "
+                  f"(hidden[k] pairs with the token drawn FROM it; NO t+1 shift)", flush=True)
         # Truncation control (mechanism test): VS_RUNNER_TOP_P moves the ENTIRE warp into the runner
         # so the sampler's kernel is out of the picture, and VS_TRUNC_BOUNDARY=1 drops the nucleus
         # boundary token -- the triton narrowing, as an explicit law. Requests MUST then be issued
@@ -241,6 +259,14 @@ def do_gen(tag):
     # there was no record of whether the clamp ever fired. Everything the runner tracks now goes
     # to a sidecar next to the generations.
     stats = {"tag": tag, "nucleus": _nucleus_prov()}
+    if not _pinned_arm and os.environ.get("VS_COUNT_DISPATCH", "1") != "0":
+        from value_steer.nucleus_pin import dispatch_counts
+        stats["dispatch"] = dispatch_counts()
+        _d = stats["dispatch"]
+        print(f"  [dispatch] triton_frac_rows={_d['triton_frac_rows']} "
+              f"triton_frac_calls={_d['triton_frac_calls']} "
+              f"rows={_d['rows']} calls={_d['calls']} -- quote the severity number against THIS "
+              f"mixture, not a pure-triton law", flush=True)
     if is_vocab:
         # The vocab monitor was PRINTED above but never persisted -- the same failure the comment
         # above describes for the AAC arms, still live on this path. The support-nesting audit
@@ -279,6 +305,71 @@ def do_gen(tag):
                                  "generation": o.outputs[0].text,
                                  "token_ids": list(o.outputs[0].token_ids)}) + "\n")
     print(f"[OK] wrote {len(prompts)} generations -> {path}", flush=True)
+    if is_vocab and os.environ.get("VS_VOCAB_DUMP_HIDDEN", "0") == "1":
+        _write_action_dump(llm, tag, prompts, outs)
+
+
+def _write_action_dump(llm, tag, prompts, outs):
+    """Persist the action-aligned capture as one .npz per arm.
+
+    Layout: `tok_<i>` [L] int32 and `h_<i>` [L, H] fp16 per prompt index, plus `index` listing the
+    indices that captured. Keyed by PROMPT INDEX, not vLLM request id -- request ids are per-engine
+    and meaningless once the process exits, and every downstream join (judged rows, oracle p-hat) is
+    on prompt index.
+
+    The scorer reads hiddens[k] with tokens[k] as the realized action -- NO t+1 shift. See
+    worker_extension.vs_drain_action_dump."""
+    import numpy as np
+    dump = llm.collective_rpc("vs_drain_action_dump")[0]
+    if not dump:
+        raise SystemExit(f"!! arm {tag}: VS_VOCAB_DUMP_HIDDEN=1 but the capture is EMPTY. The "
+                         "vocab runner did not install the dump (tag dispatch?) -- refusing to "
+                         "write a sidecar that claims a capture that did not happen.")
+    # vLLM request ids are assigned in submission order and formatted "<index>-<hash>" (measured:
+    # '0-9d53bbcb'), so the prompt index is the part BEFORE the first dash. Parsing the suffix
+    # instead yields a hex string and the check below rejects the whole capture -- which is how
+    # this was caught rather than silently written misaligned.
+    # Assert the count matches rather than trusting it: a mismatch means requests were reordered
+    # or dropped, and a silently misaligned capture is worse than no capture.
+    if len(dump) != len(prompts):
+        raise SystemExit(f"!! arm {tag}: captured {len(dump)} requests but submitted "
+                         f"{len(prompts)} prompts -- refusing to guess the prompt mapping.")
+    def _key(r):
+        try:
+            return int(str(r).split("-")[0])
+        except ValueError:
+            return None
+    keys = {r: _key(r) for r in dump}
+    if any(v is None for v in keys.values()) or sorted(keys.values()) != list(range(len(prompts))):
+        raise SystemExit(f"!! arm {tag}: request ids {sorted(dump)[:4]}... do not map onto prompt "
+                         "indices 0..N-1; refusing to write a misaligned capture.")
+    arrays, idxs, n_trailing = {}, [], 0
+    for r, (toks, feats) in dump.items():
+        i = keys[r]
+        gen = list(outs[i].outputs[0].token_ids)
+        # The capture must reproduce the committed generation EXACTLY as a prefix. Anything else
+        # means the hidden->action pairing is off and every trajectory built from it would be too.
+        # The one tolerated difference is a single trailing token: a stop token can be sampled (so
+        # captured) and then not emitted in token_ids. It is counted, not waved through -- a
+        # trajectory-max over one extra step is a real, if small, difference.
+        n_extra = len(toks) - len(gen)
+        if toks[:len(gen)] != gen or n_extra not in (0, 1):
+            j = next((k for k, (a, b) in enumerate(zip(toks, gen)) if a != b),
+                     min(len(toks), len(gen)))
+            raise SystemExit(
+                f"!! arm {tag} prompt {i}: captured {len(toks)} actions vs {len(gen)} generated "
+                f"tokens, first divergence at index {j} -- the hidden->action pairing is off; "
+                "refusing to write it.")
+        n_trailing += n_extra
+        arrays[f"tok_{i}"] = np.asarray(toks, dtype=np.int32)
+        arrays[f"h_{i}"] = feats.numpy()
+        idxs.append(i)
+    arrays["index"] = np.asarray(sorted(idxs), dtype=np.int32)
+    out = os.path.join(OUTDIR, f"safety_hidden_{tag}.npz")
+    np.savez(out, **arrays)
+    n_steps = sum(len(arrays[f"tok_{i}"]) for i in idxs)
+    print(f"[OK] action-aligned capture: {len(idxs)} prompts, {n_steps} steps, "
+          f"{n_trailing} trailing stop tokens (sampled but not emitted) -> {out}", flush=True)
 
 
 def _hh_format(prompt, answer):

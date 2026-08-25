@@ -101,3 +101,53 @@ def force_eos_rows(
         logits[rows] = float("-inf")
         logits[rows, eos_token_id] = 0.0
     return rows
+
+
+def plan_action_dump(req_ids, req_id_to_index, sampled_token_ids, num_rows):
+    """Pair sampling-site rows with the token actually committed from them. Pure bookkeeping.
+
+    ACTION-ALIGNED CONVENTION -- this is NOT the scalar cache's convention, and conflating the two
+    silently shifts every trajectory by one step:
+
+        scalar cache (decode_extract / VFD_DUMP_HIDDEN):  features[t] is the hidden AFTER token t,
+            so the realized action at features[t] is tokens[t+1] (train_vocab_head reads the
+            transition t -> t+1).
+        here:  hidden[k] is the state the sampler drew FROM, and token[k] is what it drew, so the
+            realized action at hidden[k] is token[k] ITSELF. No shift. A consumer scoring
+            sigmoid(<transform(hidden[k]), e_{token[k]}>) gets the per-step P(unsafe) that
+            calibration.posterior_threshold was calibrated on.
+
+    Row alignment: non-spec logits rows are 1:1 with requests in input_batch order
+    (gpu_model_runner.py:2047), and `req_id_to_index` is that index -- so the row for a request is
+    its input-batch index, NOT its position in `req_ids`. The two coincide in the common case and
+    diverge after a preemption, which is exactly when an index-by-position bug would go unnoticed.
+
+    Skips partial-prefill rows: vLLM computes their logits "for simplicity" and then DISCARDS the
+    sampled token (gpu_model_runner.py:2041-2044), which shows up here as an empty per-request
+    token list. Recording those would invent an action that was never committed.
+
+    Returns (entries, n_skipped) where entries is a list of (req_id, row_index, token_id) --
+    explicit triples rather than parallel lists, so a consumer cannot mis-zip them.
+
+    Raises rather than guessing: more than one token for a row means speculative decoding, whose
+    rows are draft+bonus positions and are not 1:1 with requests, so the pairing this function
+    exists to guarantee does not hold. Fail loudly -- no hidden fallback.
+    """
+    entries, n_skipped = [], 0
+    for r in req_ids:
+        i = req_id_to_index[r]
+        if not (0 <= i < num_rows):
+            raise ValueError(
+                f"request {r!r} maps to row {i}, outside the {num_rows} sampling rows: the "
+                "logits rows are not 1:1 with requests (speculative decoding on?)")
+        t = sampled_token_ids[i]
+        if t is None or len(t) == 0:
+            n_skipped += 1                    # partial prefill: token computed then discarded
+            continue
+        if len(t) != 1:
+            raise ValueError(
+                f"request {r!r} committed {len(t)} tokens in one step: speculative decoding is on, "
+                "and its rows are draft+bonus positions rather than one per request, so the "
+                "hidden->action pairing is undefined. Disable spec decode for capture runs.")
+        entries.append((r, i, int(t[0])))
+    return entries, n_skipped

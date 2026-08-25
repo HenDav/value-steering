@@ -207,6 +207,38 @@ def check_kv_cache_layout():
         raise ContractError("FlashAttentionBackend.get_kv_cache_stride_order missing")
 
 
+
+def check_action_dump_pairing():
+    """The vocab runner's action-aligned hidden dump rests on three SEMANTICS, not just field names,
+    and every one of them is a silent-corruption risk if it drifts (see steering_ops.plan_action_dump):
+
+      1. `ModelRunnerOutput.req_id_to_index` is the INPUT-BATCH row index, not the position in
+         `req_ids`. Indexing `sample_hidden_states` by position instead would mis-pair every row
+         after a preemption -- and still produce a plausible-looking capture.
+      2. Rows whose sampled token is DISCARDED (partial prefill) come back as an EMPTY list rather
+         than being dropped from the batch, which is what lets the dump skip them by emptiness.
+      3. In the non-spec path `sample_hidden_states` is `hidden_states[logits_indices]`, i.e. one
+         row per request -- the 1:1 the pairing needs.
+
+    Source-level because these are behaviours, not signatures: a rename would pass a field check.
+    """
+    from vllm.v1.worker.gpu_model_runner import GPUModelRunner
+    book = inspect.getsource(GPUModelRunner._bookkeeping_sync)
+    if "req_id_to_index_output_copy = self.input_batch.req_id_to_index.copy()" not in book:
+        raise ContractError(
+            "_bookkeeping_sync no longer copies input_batch.req_id_to_index into the output: the "
+            "action dump's row index may no longer be the input-batch row")
+    if ".clear()" not in book or "discard_sampled_tokens_req_indices" not in book:
+        raise ContractError(
+            "_bookkeeping_sync no longer clears discarded rows' sampled tokens: the action dump "
+            "detects partial-prefill rows by an EMPTY token list and would now record an action "
+            "that was never committed")
+    ex = inspect.getsource(GPUModelRunner.execute_model)
+    if "sample_hidden_states = hidden_states[logits_indices]" not in ex:
+        raise ContractError(
+            "sample_hidden_states is no longer hidden_states[logits_indices]: rows may not be 1:1 "
+            "with requests, which is the assumption the hidden->action pairing rests on")
+
 # Abstention needs only the first four; VFD needs all seven.
 ABSTENTION_CONTRACTS = [
     check_execute_model_state, check_runner_seams,
@@ -220,6 +252,7 @@ VFD_EXTRA_CONTRACTS = [
     check_kv_write_slot_mapping_source, check_model_forward_signature,
     check_block_table_api, check_runner_input_prep_and_binding,
     check_model_runner_output_fields, check_common_attention_metadata_fields,
+    check_action_dump_pairing,
 ]
 
 

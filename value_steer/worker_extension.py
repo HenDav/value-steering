@@ -45,6 +45,27 @@ class ValueSteerWorkerExtension:
         d.clear()
         return out
 
+    def vs_clear_action_dump(self) -> None:
+        """Reset the VOCAB runner's action-aligned capture buffer (call before a fresh gen chunk)."""
+        r = getattr(self.model_runner, "clear_action_dump", None)
+        if r is not None:
+            r()
+
+    def vs_drain_action_dump(self) -> dict:
+        """Drain the VOCAB runner's capture: {req_id: (action_token_ids, hiddens [L,H] fp16 CPU)}.
+
+        DISTINCT FROM vs_drain_dump, and the difference is a one-step shift, not a formatting
+        detail. vs_drain_dump (scalar VFD) pairs a token with the hidden that follows it, so the
+        action at feats[t] is tokens[t+1]. This one pairs the hidden the sampler drew FROM with what
+        it drew, so the action at hiddens[k] is tokens[k]. Scoring the vocab head as
+        sigmoid(<transform(hiddens[k]), e_{tokens[k]}>) therefore needs NO shift and reproduces the
+        per-step P(unsafe) that calibration was run on. Feeding one into the other's convention
+        silently shifts every trajectory by one step.
+
+        Separate RPC name on purpose: the two conventions must not be reachable through one call."""
+        r = getattr(self.model_runner, "drain_action_dump", None)
+        return {} if r is None else r()
+
     def vs_unembed(self) -> torch.Tensor:
         """The model's frozen unembedding weight [V, H] (fp16 CPU) -- the projection the per-vocab
         Q-head trains against (decode_extract --dump-unembed persists it next to the cache)."""
