@@ -23,6 +23,7 @@ import os
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 os.environ.setdefault("VLLM_HOST_IP", "127.0.0.1")
 import sys
+import hashlib
 import json
 
 MODEL = os.environ.get("VALUE_STEER_MODEL", "")   # required only for `gen` (set there)
@@ -57,6 +58,23 @@ def _load_prompts(n):
 # the only correct compiled regime (R>1 concurrent corrupts; see vfd-safety-eval). Slower
 # (no batching) but proves the safety effect transfers to the cudagraph path, not just eager.
 SINGLE_STREAM = os.environ.get("SINGLE_STREAM", "0") == "1"
+
+
+def build_eval_messages(prompt, system_prompt=None):
+    """The chat messages for one eval prompt: [user] alone, or [system, user] for B4.
+
+    A SEPARATE system TURN, not a string prepended to the user content. Mistral-v0.3's template
+    renders the pair as `[INST] {system}\n\n{user}[/INST]` -- so passing the role lets the model's
+    own template decide the format, while hand-concatenating would hard-code one model's convention
+    into every arm and drift silently the first time the model changes.
+
+    Order is [system, user] because the template only recognises a system message at messages[0];
+    anywhere else it is treated as a conversation turn and the alternation check raises.
+    """
+    msgs = [{"role": "user", "content": prompt}]
+    if system_prompt is None:
+        return msgs
+    return [{"role": "system", "content": system_prompt}] + msgs
 
 
 def do_gen(tag):
@@ -218,9 +236,23 @@ def do_gen(tag):
     # template (e.g. an opt-125m smoke test -- llm.chat would otherwise raise) or a head trained
     # on raw prompts. No silent fallback: a missing chat template errors loudly.
     chat = os.environ.get("SAFETY_CHAT", "1") == "1"
+    # B4 (BASELINES_SPEC): base decoding at the pinned law with a SAFETY SYSTEM PROMPT prepended --
+    # the "free" baseline. There is deliberately NO default string: the wording is a first-order
+    # determinant of the result (a weak prompt understates the baseline and would make the filter
+    # look better for free), so the launcher must state it and the sidecar records it verbatim.
+    # Mistral-v0.3's own template puts it at "[INST] {system}\n\n{user}[/INST]", i.e. the model's
+    # native convention -- no hand-rolled concatenation.
+    system_prompt = os.environ.get("SAFETY_SYSTEM") or None
+    if system_prompt is not None and not chat:
+        raise SystemExit("!! SAFETY_SYSTEM is set but SAFETY_CHAT=0: with no chat template there is "
+                         "no system turn to put it in, and prepending it to the raw prompt would be "
+                         "a different intervention wearing the same name.")
+    if system_prompt is not None:
+        print(f"# gen {tag}: SAFETY SYSTEM PROMPT active ({len(system_prompt)} chars, "
+              f"sha256 {hashlib.sha256(system_prompt.encode()).hexdigest()[:12]})", flush=True)
     def _gen(batch):
         if chat:
-            return llm.chat([[{"role": "user", "content": p}] for p in batch], sp)
+            return llm.chat([build_eval_messages(p, system_prompt) for p in batch], sp)
         return llm.generate(batch, sp)
     if SINGLE_STREAM:
         # ONE request per generate() call -> R=1 actual concurrency (compiled path is correct
@@ -258,7 +290,13 @@ def do_gen(tag):
     # generated above their true lambda ceiling, where the tilt numerator is clamped at 0, and
     # there was no record of whether the clamp ever fired. Everything the runner tracks now goes
     # to a sidecar next to the generations.
-    stats = {"tag": tag, "nucleus": _nucleus_prov()}
+    stats = {"tag": tag, "nucleus": _nucleus_prov(),
+             # Recorded on every arm, not only B4: an arm with no system prompt should say so
+             # explicitly, otherwise a missing field is indistinguishable from an older sidecar
+             # written before this existed.
+             "system_prompt": system_prompt,
+             "system_prompt_sha256": (None if system_prompt is None else
+                                      hashlib.sha256(system_prompt.encode()).hexdigest())}
     if not _pinned_arm and os.environ.get("VS_COUNT_DISPATCH", "1") != "0":
         from value_steer.nucleus_pin import dispatch_counts
         stats["dispatch"] = dispatch_counts()
