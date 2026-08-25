@@ -538,6 +538,44 @@ def main():
         u = ub.clamp_min(0).sqrt()
         triv = (en.cpu()[sup_i].double() * (hs.double() ** 2).sum(1, keepdim=True) / args.lam)
         frac_block = float(covered[sup_p > 0].double().mean())
+        # PER-STATE COVERAGE AND LEAKAGE (reporting only -- no numerics touched; `covered`, `u2` and
+        # the bound are exactly as computed above). BASELINES_SPEC G2 slices generalization
+        # degradation by COVERAGE QUARTILE, and that is only a test if coverage actually varies: the
+        # aggregate mean above cannot say whether it does. Per state:
+        #     coverage = |support tokens with a materialised block| / |support|
+        #     leakage  = 1 - coverage   (those fall back to the trivial ||e_a||^2||h||^2 / lam)
+        # plus the pi_collect-mass-weighted version, since one uncovered token carrying most of the
+        # step's mass is a different situation from one carrying almost none.
+        #
+        # DIRECTION, and it is what makes this decisive: G2 slices on a PER-PROMPT MEDIAN over
+        # steps, and a median over steps is strictly less dispersed than the per-step values it
+        # summarises. So the spread reported here is an UPPER BOUND on the spread G2 would have to
+        # slice on -- if the IQR is already degenerate at state level, it is degenerate per prompt
+        # too, and G2's pre-registered prediction is untestable rather than false.
+        _supp = sup_p > 0
+        _nsup = _supp.sum(1).clamp_min(1).double()
+        _cov_state = (covered & _supp).sum(1).double() / _nsup
+        _mass = (sup_p.double() * _supp).sum(1).clamp_min(1e-12)
+        _cov_mass = (sup_p.double() * (covered & _supp)).sum(1) / _mass
+        _q = lambda t, a: float(torch.quantile(t, a))
+        _iqr = _q(_cov_state, 0.75) - _q(_cov_state, 0.25)
+        rep_cov = {
+            "per_state_coverage": {"min": float(_cov_state.min()), "q25": _q(_cov_state, 0.25),
+                                   "median": _q(_cov_state, 0.5), "q75": _q(_cov_state, 0.75),
+                                   "max": float(_cov_state.max()), "mean": float(_cov_state.mean()),
+                                   "iqr": _iqr},
+            "per_state_leakage_median": 1.0 - _q(_cov_state, 0.5),
+            "per_state_coverage_mass_weighted": {"q25": _q(_cov_mass, 0.25),
+                                                 "median": _q(_cov_mass, 0.5),
+                                                 "q75": _q(_cov_mass, 0.75)},
+            "frac_states_fully_covered": float((_cov_state >= 1.0).double().mean()),
+            "support_size": {"mean": float(_supp.sum(1).double().mean()),
+                             "median": float(torch.quantile(_supp.sum(1).double(), 0.5))},
+            "g2_sliceable": bool(_iqr >= 0.05),
+            "g2_note": ("IQR is an UPPER bound on the per-prompt spread G2 slices on (a median over "
+                        "steps is less dispersed than the steps). IQR < 0.05 => G2's coverage-"
+                        "quartile prediction is UNTESTABLE on this design, not false."),
+        }
         gain = (u2[sup_p > 0] / triv[sup_p > 0]).double()
         qs = lambda t: [float(torch.quantile(t.double(), q)) for q in (0.5, 0.9, 0.99)]
         rep["map"] = {"n_states": int(u.numel()), "lam": args.lam, "strata_counts": counts,
@@ -547,10 +585,20 @@ def main():
                       "block_gain_vs_trivial": {"med": qs(gain)[0], "q90": qs(gain)[1],
                                                 "min": float(gain.min())},
                       "direction": "UPPER bound throughout (PSD block drop + exact invariant "
-                                   "subspace); the trivial entries are the exact S_a = 0 case"}
+                                   "subspace); the trivial entries are the exact S_a = 0 case",
+                      **rep_cov}
         print(f"[map] certified u-bar: med={qs(u)[0]:.4e} q90={qs(u)[1]:.4e} q99={qs(u)[2]:.4e} "
               f"max={float(u.max()):.4e}   ({time.time()-t0:.0f}s)", flush=True)
         print(f"[map] pairs with a materialised block: {100*frac_block:.2f}%", flush=True)
+        _c = rep_cov["per_state_coverage"]
+        print(f"[map] per-state coverage: min={_c['min']:.4f} q25={_c['q25']:.4f} "
+              f"med={_c['median']:.4f} q75={_c['q75']:.4f} max={_c['max']:.4f}  IQR={_c['iqr']:.4f}",
+              flush=True)
+        print(f"[map] states fully covered: {100*rep_cov['frac_states_fully_covered']:.2f}%   "
+              f"support size mean={rep_cov['support_size']['mean']:.2f}", flush=True)
+        print(f"[map] G2 SLICEABLE (coverage IQR >= 0.05): "
+              f"{'YES' if rep_cov['g2_sliceable'] else 'NO -- prediction is UNTESTABLE, not false'}"
+              f"   [IQR is an UPPER bound on the per-prompt spread]", flush=True)
         print(f"[map] block gain u2_block/u2_trivial: med={qs(gain)[0]:.4e} q90={qs(gain)[1]:.4e} "
               f"min={float(gain.min()):.4e}   (1.0 = the block bought NOTHING)", flush=True)
         print(f"[map] ACCEPTANCE certified median <= 1: "
