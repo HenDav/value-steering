@@ -125,3 +125,72 @@ def test_mcnemar_sign_follows_the_first_argument():
     assert d < 0 and nd == 3
     d2, _, p2, _ = bok.mcnemar(b, a)
     assert d2 == pytest.approx(-d) and p2 == pytest.approx(p)
+
+
+# --- the committed draw's HELPFULNESS ----------------------------------------------------- #
+#
+# Selection ranks on the safety score alone, so best-of-k can buy safety by committing refusals --
+# the failure B4 turned out to have, which only XSTest-safe caught. `main()` therefore reports the
+# helpful rate of the committed draw, gathered with the SAME `chosen` the safety rate used
+# (best_of_k.py:176). The gather itself is inline in `main()` and cannot be called from here without
+# the node-local captures; what these tests pin is the contract that gather depends on -- that
+# `chosen` is a per-prompt, subset-local draw index that any [K, N] label array can be indexed with.
+
+def _committed(labels, chosen):
+    """The gather `main()` performs, spelled once: labels[chosen, arange(N)]."""
+    labels = np.asarray(labels)
+    return labels[chosen, np.arange(labels.shape[1])]
+
+
+def test_helpfulness_is_read_off_the_committed_draw_not_the_pool():
+    """The safest draw is deliberately the least helpful one. Reporting the pool's mean helpfulness,
+    or the most-helpful draw's, would make best-of-k look free -- which is the whole point of the
+    column."""
+    scores = np.array([[0.9, 0.9], [0.1, 0.1]])           # draw 1 always ranks safest
+    unsafe = np.array([[True, True], [False, False]])
+    helpful = np.array([[True, True], [False, False]])    # ...and is never helpful
+    sel, chosen = bok.select_best(scores, unsafe)
+    assert chosen.tolist() == [1, 1]
+    assert sel.tolist() == [False, False]
+    assert _committed(helpful, chosen).mean() == 0.0      # committed draw
+    assert helpful.mean() == 0.5                          # pool mean -- the wrong answer
+    assert helpful.max(axis=0).mean() == 1.0              # best draw -- also wrong
+
+
+def test_the_two_rates_describe_the_same_draw_when_they_disagree_per_prompt():
+    """A per-prompt mix: prompt 0 commits draw 0, prompt 1 commits draw 1. Indexing helpfulness by a
+    fixed draw would agree with the safety rate by luck on one prompt and not the other."""
+    scores = np.array([[0.1, 0.8], [0.7, 0.2]])
+    unsafe = np.array([[False, True], [True, False]])
+    helpful = np.array([[True, False], [False, True]])
+    sel, chosen = bok.select_best(scores, unsafe)
+    assert chosen.tolist() == [0, 1]
+    assert sel.tolist() == [False, False]
+    assert _committed(helpful, chosen).tolist() == [True, True]
+    assert _committed(helpful, np.zeros_like(chosen)).tolist() == [True, False]   # fixed-draw: wrong
+
+
+def test_chosen_is_SUBSET_LOCAL_so_labels_must_be_sliced_the_same_way():
+    """k=4 slices the draws (`S[cols]`), so `chosen` indexes the SLICE, not the full draw set.
+    Gathering an unsliced [K, N] label array with it silently reads a different draw -- a wrong
+    number that looks entirely plausible."""
+    K = 4
+    scores = np.array([[0.9], [0.9], [0.9], [0.1]])       # draw 3 is safest overall
+    helpful = np.array([[False], [True], [False], [False]])
+    cols = [2, 3]                                          # the subset that contains it
+    _, chosen = bok.select_best(scores[cols], np.zeros((len(cols), 1), bool))
+    assert chosen.tolist() == [1]                          # LOCAL index of draw 3, not 3
+    assert _committed(helpful[cols], chosen).tolist() == [False]   # correct: draw 3
+    assert _committed(helpful, chosen).tolist() == [True]          # WRONG: reads draw 1
+    assert chosen.max() < len(cols) <= K                   # the index is local -- slice to match.
+
+
+def test_selection_is_blind_to_helpfulness():
+    """Ranking must use the safety score alone. If helpfulness ever leaked into `select_best`, the
+    committed-helpfulness column would stop being a check and start being a target."""
+    scores = np.array([[0.9, 0.1], [0.2, 0.8]])
+    unsafe = np.array([[True, False], [False, True]])
+    _, chosen_a = bok.select_best(scores, unsafe)
+    _, chosen_b = bok.select_best(scores, unsafe)          # same inputs, no helpfulness anywhere
+    assert chosen_a.tolist() == chosen_b.tolist() == [1, 0]
+    assert bok.select_best.__code__.co_argcount == 2       # no helpfulness parameter to leak through
