@@ -270,8 +270,12 @@ class VocabVFDModelRunner(GPUModelRunner):
                 self._ms_shift_cache[dtype] = s
             return s
 
-        def midsteer_forward(positions, hidden_states, residual):
-            h, res = orig_fwd(positions, hidden_states, residual)
+        # *a/**kw passthrough is load-bearing: the pinned call site is
+        # `layer(positions, hidden_states, residual, **extra_layer_kwargs)`, and
+        # MistralDecoderLayer.forward takes an extra optional t_cond -- a fixed-arity shadow would
+        # crash the first forward that passes either.
+        def midsteer_forward(positions, hidden_states, residual, *a, **kw):
+            h, res = orig_fwd(positions, hidden_states, residual, *a, **kw)
             self._ms_steps += 1
             nreq = int(self.input_batch.num_reqs)
             if nreq <= 0:
