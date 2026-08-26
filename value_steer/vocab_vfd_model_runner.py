@@ -220,7 +220,11 @@ class VocabVFDModelRunner(GPUModelRunner):
         if (p := cfg.get("value_head_path")):
             self.value_head = load_vocab_value_head(p, hidden, device, arch=cfg.get("arch"))
         else:                                                # untrained head (M=0 -> passthrough scoring)
-            self.value_head = VocabValueHead(hidden, arch=cfg.get("arch", "bilinear"),
+            # `or` and not .get's default: safety_eval always emits the "arch" key, as None when
+            # VOCAB_ARCH is unset ("loader infers from checkpoint") -- with no checkpoint there is
+            # nothing to infer from, and the explicit None defeated a .get default here. Latent
+            # until job 118192, the first arm ever launched without a head env var.
+            self.value_head = VocabValueHead(hidden, arch=cfg.get("arch") or "bilinear",
                                              rank=cfg.get("rank")).to(device)
         self.value_head.eval()
 

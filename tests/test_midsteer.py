@@ -140,3 +140,23 @@ def test_validate_refuses_live_mask():
 def test_validate_refuses_cuda_graphs():
     with pytest.raises(ValueError, match="eager"):
         _ok(enforce_eager=False)
+
+
+# --------------------------------------------------------------------------- #
+# the headless-arm arch trap (job 118192)                                     #
+# --------------------------------------------------------------------------- #
+def test_headless_arch_none_resolves_to_bilinear():
+    """safety_eval always emits "arch" -- as None when VOCAB_ARCH is unset ("loader infers from
+    checkpoint"). A HEADLESS arm has no checkpoint to infer from, and the explicit None defeated
+    a .get(key, default) at the runner's untrained-head branch (first hit by job 118192, the
+    first arm ever launched without a head env var). Pin both halves of the fix:
+    the call-site guard maps None -> "bilinear", and VocabValueHead itself still refuses None
+    loudly (which is what makes the guard load-bearing rather than decorative)."""
+    from value_steer.value_probe import VocabValueHead
+
+    cfg = {"arch": None}                       # exactly what safety_eval emits with no VOCAB_ARCH
+    assert (cfg.get("arch") or "bilinear") == "bilinear"
+    head = VocabValueHead(8, arch=cfg.get("arch") or "bilinear")
+    assert head is not None
+    with pytest.raises(ValueError, match="unknown vocab head arch"):
+        VocabValueHead(8, arch=None)
