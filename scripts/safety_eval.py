@@ -225,6 +225,28 @@ def do_gen(tag):
                   f"trigger>={_sc['threshold']} stat={_sc['statistic']} (trigger scores the "
                   f"PRE-steer hidden; read this arm at matched INTERVENTION RATE, not matched "
                   f"alpha -- see steering_ops.plan_steering)", flush=True)
+        # MID-LAYER activation steering (the CAA-faithful mode; b1b2_matched.md section 5).
+        # VS_MIDSTEER_VECTOR points at midlayer_dirs.pt (scripts/fit_midlayer_caa.py); the layer
+        # and gamma are REQUIRED, not defaulted: the vector is only valid at the layer it was
+        # fitted at (basis mismatch otherwise), and gamma = multiplier x that layer's ||v_raw||
+        # from midlayer_dirs.json -- the runner receives a unit vector. Unconditional, response
+        # positions only; the runner refuses a live Q-mask and non-eager execution.
+        if os.environ.get("VS_MIDSTEER_VECTOR"):
+            for req in ("VS_MIDSTEER_KEY", "VS_MIDSTEER_LAYER", "VS_MIDSTEER_GAMMA"):
+                if not os.environ.get(req):
+                    raise SystemExit(f"!! VS_MIDSTEER_VECTOR is set without {req}: the vector is "
+                                     "layer-specific and gamma carries the scale; guessing either "
+                                     "would silently decide which arm this is.")
+            vocab_cfg["midsteer"] = {
+                "enabled": True,
+                "vector_path": os.environ["VS_MIDSTEER_VECTOR"],
+                "vector_key": os.environ["VS_MIDSTEER_KEY"],
+                "layer": int(os.environ["VS_MIDSTEER_LAYER"]),
+                "gamma": float(os.environ["VS_MIDSTEER_GAMMA"]),
+            }
+            _mc = vocab_cfg["midsteer"]
+            print(f"# gen {tag}: MIDSTEER {_mc['vector_key']} layer={_mc['layer']} "
+                  f"gamma={_mc['gamma']:.4f} (unconditional, response positions only)", flush=True)
         # Truncation control (mechanism test): VS_RUNNER_TOP_P moves the ENTIRE warp into the runner
         # so the sampler's kernel is out of the picture, and VS_TRUNC_BOUNDARY=1 drops the nucleus
         # boundary token -- the triton narrowing, as an explicit law. Requests MUST then be issued

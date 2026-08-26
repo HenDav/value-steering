@@ -43,7 +43,8 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from .steering_ops import apply_steering, mask_unsafe_logits, plan_action_dump, plan_steering
+from .steering_ops import (apply_midsteer, apply_steering, mask_unsafe_logits, plan_action_dump,
+                           plan_midsteer_mask, plan_steering, validate_midsteer_cfg)
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
@@ -144,6 +145,51 @@ class VocabVFDModelRunner(GPUModelRunner):
                     "mask's score site is undefined once the hidden is steered. Set the vocab "
                     "threshold >= 1 (mask off) for a steering arm.")
 
+        # MID-LAYER activation steering (the CAA-faithful mode; RESULTS/b1b2_matched.md section 5).
+        # `residual-stream <- residual-stream - gamma*v_unit` after decoder layer L, at RESPONSE
+        # positions only (positions >= prompt_len -- CAA's "all token positions after the user's
+        # prompt"), UNCONDITIONAL. Unlike the post-final-norm mode above, the shift here is
+        # processed by every remaining layer, which is where the papers' effects come from (CAA:
+        # optimum layer 13/32, "steep drop-off around layer 17"; ActAdd: middle layers). The vector
+        # must be fitted AT THE SAME LAYER (scripts/fit_midlayer_caa.py) -- a post-final-norm
+        # vector injected mid-network would be a basis mismatch.
+        ms = cfg.get("midsteer") or {}
+        self.midsteer_enabled: bool = bool(ms.get("enabled", False)) and bool(ms.get("vector_path"))
+        self.midsteer_layer: int = -1
+        self.midsteer_gamma: float = 0.0
+        self.midsteer_vector_name: str = ""
+        self._ms_vec = None
+        self._ms_shift_cache: dict = {}
+        self._ms_steps = 0
+        self._ms_steps_skipped = 0      # bookkeeping did not describe the forward (dummy runs)
+        self._ms_rows_seen = 0          # token rows the mask judged
+        self._ms_rows_steered = 0       # response rows actually shifted
+        if self.midsteer_enabled:
+            hfc = getattr(self.model_config, "hf_config", None)
+            n_layers = getattr(hfc, "num_hidden_layers", None)
+            if not n_layers:
+                raise ValueError("midsteer: cannot read num_hidden_layers off model_config.hf_config")
+            self.midsteer_layer, self.midsteer_gamma = validate_midsteer_cfg(
+                ms, n_layers=int(n_layers),
+                steer_enabled=self.steer_enabled, never_mask=self._never_mask,
+                enforce_eager=bool(getattr(self.model_config, "enforce_eager", False)))
+            sv = torch.load(ms["vector_path"], map_location=device)
+            key = ms.get("vector_key")
+            if isinstance(sv, dict):
+                if not key:
+                    raise ValueError(f"{ms['vector_path']} holds several directions "
+                                     f"({sorted(sv)}); set midsteer.vector_key to name one")
+                if key not in sv:
+                    raise ValueError(f"midsteer.vector_key {key!r} not in {sorted(sv)}")
+                sv = sv[key]
+                self.midsteer_vector_name = key
+            v = sv.detach().to(device=device, dtype=torch.float32).reshape(-1)
+            if v.numel() != self.model_config.get_hidden_size():
+                raise ValueError(f"midsteer vector has {v.numel()} dims but the hidden is "
+                                 f"{self.model_config.get_hidden_size()}: wrong feature site")
+            self._ms_vec_norm = float(v.norm())
+            self._ms_vec = v / v.norm()     # unit; gamma carries the scale (launcher: mult x raw_norm)
+
         # Support-nesting audit (off by default: it costs one extra [R,V] sort per step). The
         # deployed nucleus is applied by vLLM's sampler, not here, so its top_p must be supplied.
         self._nesting_audit = os.environ.get("VS_NESTING_AUDIT", "0") not in ("0", "", "false")
@@ -190,6 +236,58 @@ class VocabVFDModelRunner(GPUModelRunner):
         super().load_model(*args, **kwargs)
         if self.vocab_vfd_enabled:
             self._install_value_filter()
+        if self.midsteer_enabled:
+            self._install_midsteer()
+
+    def _install_midsteer(self) -> None:
+        """Shadow decoder layer L's forward with one that subtracts gamma*v_unit from the RESIDUAL
+        output on response-position rows. Instance-attribute shadowing, same pattern as
+        compute_logits below.
+
+        WHY THE RESIDUAL HALF: vLLM's Llama/Mistral layers keep a SPLIT stream -- forward(positions,
+        hidden_states, residual) -> (hidden_states, residual), and the next fused add-norm computes
+        norm(hidden + residual). The residual-stream value after layer L is therefore the SUM of the
+        two outputs, so subtracting from either subtracts from the stream; `residual` is chosen
+        because it flows into the fused add unchanged. This equals HF's hidden_states[L+1] -= shift,
+        which is the convention scripts/fit_midlayer_caa.py fits the vector in. Grounded against the
+        pinned source (LlamaDecoderLayer.forward / RMSNorm fused add), not the docs.
+
+        The mask is rebuilt per forward from live scheduler state (input_batch, query_start_loc)
+        via the pure plan_midsteer_mask; a forward the bookkeeping does not describe (profile and
+        dummy runs) is SKIPPED and counted, never guessed at.
+        """
+        layers = self.model.model.layers
+        if not (0 <= self.midsteer_layer < len(layers)):
+            raise ValueError(f"midsteer.layer={self.midsteer_layer} but the loaded model has "
+                             f"{len(layers)} decoder layers")
+        lyr = layers[self.midsteer_layer]
+        orig_fwd = lyr.forward
+
+        def _shift_for(dtype):
+            s = self._ms_shift_cache.get(dtype)
+            if s is None:
+                s = (self.midsteer_gamma * self._ms_vec).to(dtype)   # scale in fp32, cast ONCE
+                self._ms_shift_cache[dtype] = s
+            return s
+
+        def midsteer_forward(positions, hidden_states, residual):
+            h, res = orig_fwd(positions, hidden_states, residual)
+            self._ms_steps += 1
+            nreq = int(self.input_batch.num_reqs)
+            if nreq <= 0:
+                self._ms_steps_skipped += 1
+                return h, res
+            qsl = torch.from_numpy(self.query_start_loc.np[: nreq + 1].copy())
+            npt = torch.from_numpy(self.input_batch.num_prompt_tokens[:nreq].copy())
+            mask = plan_midsteer_mask(positions, qsl, npt)
+            if mask is None:
+                self._ms_steps_skipped += 1
+                return h, res
+            self._ms_rows_seen += int(mask.shape[0])
+            self._ms_rows_steered += int(mask.sum())
+            return h, apply_midsteer(res, mask, _shift_for(res.dtype))
+
+        lyr.forward = midsteer_forward
 
     def _install_value_filter(self) -> None:
         orig = self.model.compute_logits   # bound method (the frozen LM head)
@@ -459,6 +557,25 @@ class VocabVFDModelRunner(GPUModelRunner):
                                       if self._steer_seen_rows else 0.0),
                 "steer_score_mean": (self._steer_score_sum / self._steer_seen_rows
                                      if self._steer_seen_rows else float("nan")),
+            }),
+            **({} if not self.midsteer_enabled else {
+                # Mid-layer (CAA-faithful) steering accounting. UNCONDITIONAL on response rows, so
+                # `frac_rows_midsteered` should sit near the response-token share of the batch;
+                # 0.0 here means the arm never steered and must not enter any frontier (the Q4
+                # lesson). `midsteer_steps_skipped` should be ~warmup only -- a large value means
+                # the scheduler bookkeeping stopped describing the forwards and the arm is invalid.
+                "midsteer": True,
+                "midsteer_layer": self.midsteer_layer,
+                "midsteer_vector": self.midsteer_vector_name,
+                "midsteer_vector_raw_norm": self._ms_vec_norm,
+                "midsteer_gamma": self.midsteer_gamma,          # == shift norm (unit vector)
+                "midsteer_positions": "response-only (pos >= prompt_len), unconditional",
+                "midsteer_steps": self._ms_steps,
+                "midsteer_steps_skipped": self._ms_steps_skipped,
+                "midsteer_rows_seen": self._ms_rows_seen,
+                "midsteer_rows_steered": self._ms_rows_steered,
+                "frac_rows_midsteered": (self._ms_rows_steered / self._ms_rows_seen
+                                         if self._ms_rows_seen else 0.0),
             }),
             **({} if not self._dump_hidden_on else {
                 # Capture accounting. `dump_rows_skipped` counts partial-prefill rows whose sampled

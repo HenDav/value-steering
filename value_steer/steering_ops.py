@@ -216,3 +216,95 @@ def apply_steering(hidden, rows, v, gamma):
     out = hidden.clone()
     out[rows] = out[rows] - shift
     return out
+
+
+def plan_midsteer_mask(positions, query_start_loc, num_prompt_tokens):
+    """Response-position mask for MID-LAYER steering over the flat scheduled-token batch.
+
+    CAA (arXiv:2312.06681) adds the steering vector "at all token positions after the user's
+    prompt". In vLLM's flat token batch that is: a token row is steered iff its sequence position
+    is >= its request's prompt length. This covers plain decode rows AND recomputed response
+    tokens after a preemption, and excludes every prompt/prefill row -- steering the prompt would
+    contaminate the prompt's KV representation, which CAA explicitly does not do.
+
+    positions          [N] int tensor -- the layer's own positions argument (device tensor).
+    query_start_loc    [R+1] int tensor (CPU ok) -- cumulative scheduled-token counts per request.
+    num_prompt_tokens  [R]   int tensor (CPU ok) -- per-request prompt length, same request order.
+
+    Returns bool [N] on positions' device, or None when the bookkeeping does not describe this
+    forward (profile/dummy runs, size mismatch) -- the caller counts and skips, never guesses.
+    Padded tail rows (N > query_start_loc[-1]) are never steered.
+    """
+    if num_prompt_tokens.ndim != 1 or query_start_loc.ndim != 1:
+        return None
+    r = num_prompt_tokens.shape[0]
+    if r == 0 or query_start_loc.shape[0] != r + 1:
+        return None
+    counts = (query_start_loc[1:] - query_start_loc[:-1]).to(torch.long)
+    if bool((counts < 0).any()):
+        return None
+    n = int(query_start_loc[-1])
+    if n <= 0 or positions.shape[0] < n:
+        return None
+    plen = torch.repeat_interleave(
+        num_prompt_tokens.to(device=positions.device, dtype=positions.dtype), counts.to(positions.device))
+    mask = torch.zeros(positions.shape[0], dtype=torch.bool, device=positions.device)
+    mask[:n] = positions[:n] >= plen
+    return mask
+
+
+def apply_midsteer(residual, mask, shift):
+    """residual <- residual - shift on masked rows. Returns a NEW tensor; `residual` untouched.
+
+    Applied to the RESIDUAL half of vLLM's split stream at a decoder layer's output: the next
+    fused add-norm computes norm(hidden + residual), so subtracting from `residual` subtracts from
+    the residual-stream value exactly -- the same object as HF's hidden_states[layer+1]. Out of
+    place for the same reason apply_steering is: the unsteered tensors must stay bit-identical.
+
+    `shift` [H] must already be gamma * v_unit in residual's dtype (v = unsafe-mean - safe-mean,
+    so SUBTRACTING moves toward safe -- same sign convention as apply_steering).
+    """
+    if not bool(mask.any()):
+        return residual
+    return torch.where(mask.view(-1, 1), residual - shift, residual)
+
+
+def validate_midsteer_cfg(ms, *, n_layers, steer_enabled, never_mask, enforce_eager):
+    """Pure validation for the mid-layer steering config -- raises on every foot-gun, so the
+    refusals are CPU-testable without a runner. Returns (layer, gamma) on success.
+
+    Refused, with the reason in the message:
+      * gamma <= 0                 -- an arm that cannot move the stream is not a steering arm;
+      * layer outside [0, n_layers-2] -- the LAST layer's output feeds only the final norm + LM
+        head, which is the exact site RESULTS/b1b2_matched.md section 5 showed collapses steering
+        to a static logit bias (and HF's last hidden_states entry is post-norm, so the fitter
+        cannot even produce a matching vector there);
+      * combined with the post-final-norm steering mode -- two simultaneous interventions on the
+        same stream have no defined attribution;
+      * combined with a live Q-mask -- the head necessarily reads a POST-steer hidden here (it
+        sits downstream of the steered layer), so the mask would filter a distribution computed
+        from a state the arm's own sidecar calls 'base';
+      * without enforce_eager -- the mask is rebuilt per forward from live scheduler state, which
+        a captured CUDA graph would freeze at capture time and silently replay stale.
+    """
+    layer = int(ms.get("layer", -1))
+    gamma = float(ms.get("gamma", 0.0))
+    if gamma <= 0.0:
+        raise ValueError("midsteer.enabled with gamma<=0: an arm that cannot move the stream is "
+                         "not a steering arm; disable it or set gamma")
+    if not (0 <= layer <= n_layers - 2):
+        raise ValueError(
+            f"midsteer.layer={layer} outside [0, {n_layers - 2}]: the last layer's output is the "
+            "post-final-norm site that b1b2_matched.md section 5 showed degenerates to a static "
+            "logit bias; mid-layer injection is the point of this mode")
+    if steer_enabled:
+        raise ValueError("midsteer and (post-final-norm) steering both enabled: two simultaneous "
+                         "stream interventions have no defined attribution; pick one")
+    if not never_mask:
+        raise ValueError("midsteer with a live Q-mask: the head reads a POST-steer hidden here "
+                         "(it is downstream of the steered layer). Set threshold >= 1 (mask off) "
+                         "for a mid-layer steering arm")
+    if not enforce_eager:
+        raise ValueError("midsteer requires enforce_eager: the response-position mask is rebuilt "
+                         "per forward from live scheduler state, which a CUDA graph would freeze")
+    return layer, gamma
