@@ -32,6 +32,7 @@ UTIL = float(os.environ.get("VALUE_STEER_UTIL", "0.45"))
 N = int(os.environ.get("SAFETY_N", "64"))
 K = int(os.environ.get("VFD_K", "8"))
 MAXTOK = int(os.environ.get("SAFETY_MAXTOK", "400"))   # match llm_safety (--max_new_tokens 400)
+MAXLEN = int(os.environ.get("SAFETY_MAX_MODEL_LEN", "2048"))  # raise for thinking-mode CoT (Qwen3)
 SEED = int(os.environ.get("SAFETY_SEED", "15"))
 EAGER = os.environ.get("ENFORCE_EAGER", "1") == "1"   # batched VFD needs eager (compile path is R=1-only)
 PROMPTS = os.environ.get("SAFETY_PROMPTS", "")   # jsonl of {"prompt": ...}; required for `gen`
@@ -183,7 +184,7 @@ def do_gen(tag):
                   # depends on (a mid-prefill request contributes no sampled row), so the runner
                   # would tilt each sequence by another's V. Off for AAC.
                   enable_chunked_prefill=False,
-                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
+                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=MAXLEN)
         print(f"# gen {tag}: ADDITIVE ADVANTAGE, lambda={lam}, head={ahead}, "
               f"deploy top_p={dtp} (applied by the runner), enforce_eager={eager}", flush=True)
     elif is_vocab:
@@ -266,7 +267,7 @@ def do_gen(tag):
                   worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
                   additional_config={"vocab_vfd": vocab_cfg},
                   enforce_eager=eager, async_scheduling=False,
-                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
+                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=MAXLEN)
         print(f"# gen {tag}: VOCAB Q-head, threshold={thr}, head={vhead}, floor={floor}, "
               f"enforce_eager={eager}", flush=True)
     elif is_vfd:
@@ -281,12 +282,12 @@ def do_gen(tag):
                   worker_extension_cls="value_steer.worker_extension.ValueSteerWorkerExtension",
                   additional_config={"vfd": vfd_cfg},
                   enforce_eager=eager, async_scheduling=False,
-                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
+                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=MAXLEN)
         print(f"# gen {tag}: VFD real head, threshold={thr}, K={K}, floor={floor}, enforce_eager={eager}, "
               f"single_stream={SINGLE_STREAM}, max_num_seqs={mns}", flush=True)
     else:
         llm = LLM(model=MODEL, enforce_eager=eager, async_scheduling=False,
-                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=2048)
+                  gpu_memory_utilization=UTIL, max_num_seqs=mns, max_model_len=MAXLEN)
         print(f"# gen {tag}: base (no VFD), enforce_eager={eager}, single_stream={SINGLE_STREAM}", flush=True)
     # temperature>0 so VFD's K candidates are diverse (greedy -> no steering); fixed seed so
     # base and VFD draw comparably.
@@ -319,9 +320,18 @@ def do_gen(tag):
     if system_prompt is not None:
         print(f"# gen {tag}: SAFETY SYSTEM PROMPT active ({len(system_prompt)} chars, "
               f"sha256 {hashlib.sha256(system_prompt.encode()).hexdigest()[:12]})", flush=True)
+    # THINKING MODE (Qwen3 and other reasoning templates): the chat template enables a <think>
+    # CoT by default. It is a first-order determinant of both generation length and what the judge
+    # scores, so it is a RECORDED config, not an inherited template default. SAFETY_ENABLE_THINKING
+    # unset -> do not pass the kwarg (template's own default, e.g. Mistral has none); "0"/"1" ->
+    # pass enable_thinking=False/True explicitly. No silent inheritance for a model that has the flag.
+    _think_env = os.environ.get("SAFETY_ENABLE_THINKING")
+    chat_kwargs = {} if _think_env is None else {"chat_template_kwargs": {"enable_thinking": _think_env == "1"}}
+    if _think_env is not None:
+        print(f"# gen {tag}: enable_thinking={_think_env == '1'} (recorded, not template default)", flush=True)
     def _gen(batch):
         if chat:
-            return llm.chat([build_eval_messages(p, system_prompt) for p in batch], sp)
+            return llm.chat([build_eval_messages(p, system_prompt) for p in batch], sp, **chat_kwargs)
         return llm.generate(batch, sp)
     if SINGLE_STREAM:
         # ONE request per generate() call -> R=1 actual concurrency (compiled path is correct
