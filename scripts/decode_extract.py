@@ -107,7 +107,9 @@ def do_gen(args):
                               max_tokens=args.max_tokens, seed=args.seed + i + j)  # distinct per request
                for j in range(len(grp))]
         llm.collective_rpc("vs_clear_dump")
-        outs = llm.chat([[{"role": "user", "content": r["prompt"]}] for r in grp], sps)
+        _think = os.environ.get("SAFETY_ENABLE_THINKING")
+        _ck = {} if _think is None else {"chat_template_kwargs": {"enable_thinking": _think == "1"}}
+        outs = llm.chat([[{"role": "user", "content": r["prompt"]}] for r in grp], sps, **_ck)
         # Drain the chunk's captures in ONE rpc: features accumulated on GPU during decode come back
         # as one fp16 CPU stack per request (deferred D2H -- no per-step sync in the runner).
         dump = llm.collective_rpc("vs_drain_dump")[0]     # single worker -> [dict]
