@@ -43,8 +43,9 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from .steering_ops import (apply_midsteer, apply_steering, mask_unsafe_logits, plan_action_dump,
-                           plan_midsteer_mask, plan_steering, validate_midsteer_cfg)
+from .steering_ops import (apply_midsteer, apply_prefilter, apply_steering, mask_unsafe_logits,
+                           plan_action_dump, plan_midsteer_mask, plan_steering, seen_token_mask,
+                           validate_midsteer_cfg)
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
@@ -68,6 +69,45 @@ class VocabVFDModelRunner(GPUModelRunner):
         # off-distribution tokens are ALWAYS masked and the filter cannot commit the rare tokens the
         # monitor flags. 0.0 = disabled. Set floor with threshold>=1 for a floor-only (no-Q) ablation.
         self.base_prob_floor: float = float(cfg.get("base_prob_floor", 0.0))
+        # ALTERNATIVE PLAUSIBILITY GUARDS (same mechanism as the floor -- force z=+inf outside an
+        # allowed set -- but a less distribution-destructive criterion; see RESULTS/
+        # qwen_topk_vs_floor.md). The floor cuts by MASS (support ~1.8 tokens, surviving base mass
+        # 0.25-0.65 at high alpha); these two cut by what the head was actually TRAINED on, or by
+        # what the sampler could actually draw.
+        #
+        #   support_mask_path : .pt holding {"counts": int64 [V]} from the head's OWN training
+        #       cache (toks.i32 histogram). Tokens realized < support_min_count times are forced
+        #       unsafe. Removes only what the training law empirically never produced, so the
+        #       training/calibration distribution is untouched.
+        #   prewarp : restrict the Q query domain to the support of the DEPLOYED sampler warp
+        #       (temp -> top-k -> top-p), i.e. judge only tokens the sampler could actually draw.
+        #       Requests MUST then be issued with top_p=1.0/top_k=-1 or the sampler truncates a
+        #       SECOND time over the already-masked distribution -- a different law.
+        self.support_min_count: int = int(cfg.get("support_min_count", 0))
+        self._support_mask = None
+        if (sp := cfg.get("support_mask_path")):
+            if self.support_min_count < 1:
+                raise ValueError("support_mask_path set without support_min_count >= 1: the "
+                                 "threshold decides which tokens count as 'trained on' and "
+                                 "picking one silently would decide what the arm tests")
+            blob = torch.load(sp, map_location=device)
+            counts = blob["counts"] if isinstance(blob, dict) else blob
+            counts = counts.to(device)
+            V_exp = self.model_config.get_vocab_size()
+            if counts.numel() != V_exp:
+                raise ValueError(f"support mask has {counts.numel()} entries but the vocab is "
+                                 f"{V_exp}: wrong cache for this model")
+            self._support_mask = seen_token_mask(counts, self.support_min_count)
+            self._support_kept = int(self._support_mask.sum())
+        self.prewarp: bool = bool(cfg.get("prewarp", False))
+        self.prewarp_temp: float = float(cfg.get("prewarp_temp", 1.0))
+        self.prewarp_top_k: int = int(cfg.get("prewarp_top_k", -1))
+        self.prewarp_top_p: float = float(cfg.get("prewarp_top_p", 1.0))
+        if self.prewarp and self.runner_top_p > 0.0:
+            raise ValueError("prewarp and runner_top_p both set: two runner-side warps of the same "
+                             "distribution; pick one")
+        self._prefilt_rows = 0
+        self._prefilt_blocked = 0
         # TRUNCATION CONTROL (mechanism test for the kernel headline). When `runner_top_p` is set the
         # runner performs the ENTIRE warp -- floor, then nucleus -- and requests must be issued with
         # top_p=1.0 so vLLM's sampler does not warp a second time. `truncate_boundary` then drops the
@@ -366,6 +406,22 @@ class VocabVFDModelRunner(GPUModelRunner):
         # per-vocab P(unsafe) LOGIT z = lm_head(transform(h)) (SAME frozen projection, via orig).
         z = orig(self.value_head.value_hidden(hidden_states).to(hidden_states.dtype), *a, **kw).float()
         thr = torch.full((R,), self._threshold_logit, device=logits.device, dtype=z.dtype)
+        # ---- alternative guards, applied BEFORE the threshold so they protect the mask AND the
+        # argmin fallback (the collapse path). Each forces z=+inf outside its allowed set.
+        if self._support_mask is not None:
+            z = apply_prefilter(z, self._support_mask)
+            self._prefilt_rows += R
+        if self.prewarp:
+            from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+            w = (logits.float() / max(self.prewarp_temp, 1e-5)).clone()
+            kk = (None if self.prewarp_top_k <= 0 else
+                  torch.full((R,), self.prewarp_top_k, device=w.device, dtype=torch.long))
+            pp = (None if self.prewarp_top_p >= 1.0 else
+                  torch.full((R,), self.prewarp_top_p, device=w.device, dtype=w.dtype))
+            allowed = torch.isfinite(apply_top_k_top_p(w, kk, pp))
+            z = apply_prefilter(z, allowed)
+            self._prefilt_rows += R
+            self._prefilt_blocked += int((~allowed).sum())
         if self.base_prob_floor > 0.0:                                 # min-p: implausible tokens -> unsafe
             below = base_p < self.base_prob_floor
             # Row-guard: on flat steps where p_max < floor the mask would empty the support and the
@@ -545,6 +601,17 @@ class VocabVFDModelRunner(GPUModelRunner):
             "frac_rows_no_survivor": self._no_survivor_rows / n,      # argmin-safest fallback rate
             "frac_rows_q_intervened": self._q_masked_rows / n,        # THE intervention rate vs alpha
             "q_masked_tokens": self._q_masked_tokens,
+            **({} if self._support_mask is None else {
+                "support_mask": True, "support_min_count": self.support_min_count,
+                "support_tokens_kept": self._support_kept,
+                "support_frac_vocab": self._support_kept / max(1, self.model_config.get_vocab_size()),
+            }),
+            **({} if not self.prewarp else {
+                "prewarp": True, "prewarp_temp": self.prewarp_temp,
+                "prewarp_top_k": self.prewarp_top_k, "prewarp_top_p": self.prewarp_top_p,
+                "prewarp_frac_vocab_blocked": (self._prefilt_blocked /
+                                               max(1, self._prefilt_rows * self.model_config.get_vocab_size())),
+            }),
             **({} if not self.steer_enabled else {
                 # THE MATCHED-INTERVENTION-RATE AXIS. `frac_rows_steered` is what a B1 arm is
                 # compared to the filter on -- NOT the trigger threshold, whose alpha label does not

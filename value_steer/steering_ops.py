@@ -308,3 +308,44 @@ def validate_midsteer_cfg(ms, *, n_layers, steer_enabled, never_mask, enforce_ea
         raise ValueError("midsteer requires enforce_eager: the response-position mask is rebuilt "
                          "per forward from live scheduler state, which a CUDA graph would freeze")
     return layer, gamma
+
+
+def apply_prefilter(z, allowed, row_guard=True):
+    """Force `z = +inf` (maximally unsafe) OUTSIDE an allowed set, before the Q threshold.
+
+    This is the ONE mechanism behind every plausibility guard the vocab runner supports; the guards
+    differ only in how `allowed` is defined:
+        floor          allowed = base_p >= floor              (mass criterion)
+        support mask   allowed = token seen >= N times in the head's own training cache
+        pre-warp       allowed = support of the DEPLOYED sampler warp (temp -> top-k -> top-p)
+
+    Why +inf and not a logits mask: it protects BOTH decision sites at once. A token outside the set
+    can never survive `z < c`, AND can never be chosen by `mask_unsafe_logits`'s argmin fallback --
+    which is the path that produced the Qwen collapse (86 % of fallback commits were tokens the head
+    had never been trained on). Masking the logits alone would leave the fallback unprotected.
+
+    `row_guard` disables the filter on any row where it would forbid EVERYTHING, so the guard can
+    never empty the support and degenerate the fallback to token 0 (mirrors the floor's own guard).
+    Direction: the guard can only ever make the filter LESS restrictive, never more.
+
+    z [R, V] float (modified out of place), allowed [R, V] or [V] bool -> z.
+    """
+    if allowed.dim() == 1:
+        allowed = allowed.view(1, -1).expand_as(z)
+    if row_guard:
+        none_allowed = ~allowed.any(dim=1, keepdim=True)   # [R,1]: guard would forbid everything
+        allowed = allowed | none_allowed                   # such rows fall back to unrestricted
+    return z.masked_fill(~allowed, float("inf"))
+
+
+def seen_token_mask(counts, min_count):
+    """[V] bool: tokens realized at least `min_count` times in the head's training cache.
+
+    The head is supervised on the REALIZED token only, so `counts` (from the cache's toks.i32) is
+    exactly its supervision histogram. Tokens below the threshold are ones the head was never (or
+    barely) taught about, where its score is extrapolation rather than evidence -- and the vocab
+    mask is permissive by default, so it PASSES them unless confident they are unsafe.
+    """
+    if min_count < 1:
+        raise ValueError(f"min_count must be >= 1, got {min_count}")
+    return counts >= min_count

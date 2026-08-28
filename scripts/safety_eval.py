@@ -194,6 +194,36 @@ def do_gen(tag):
                      "arch": os.environ.get("VOCAB_ARCH") or None}   # None -> loader infers from checkpoint
         if floor > 0:
             vocab_cfg["base_prob_floor"] = floor
+        # ALTERNATIVE GUARDS to the floor (RESULTS/qwen_topk_vs_floor.md). Same mechanism, less
+        # destructive criteria. Both are opt-in and fully recorded in the sidecar.
+        #   VS_SUPPORT_MASK=<counts.pt> + VS_SUPPORT_MIN=<N>: forbid tokens the head saw < N times
+        #     in its OWN training cache. N is REQUIRED -- it defines what "trained on" means and
+        #     choosing it silently would decide what the arm tests.
+        #   VS_PREWARP=1: restrict the Q query domain to the support of the deployed sampler warp.
+        #     Requests must then be issued with SAFETY_TOP_P=1.0 / SAFETY_TOP_K=-1 (the runner
+        #     replicates the law itself) or the sampler truncates a SECOND time -> a different law.
+        if os.environ.get("VS_SUPPORT_MASK"):
+            if not os.environ.get("VS_SUPPORT_MIN"):
+                raise SystemExit("!! VS_SUPPORT_MASK set without VS_SUPPORT_MIN: the min-count "
+                                 "threshold defines which tokens count as trained-on.")
+            vocab_cfg["support_mask_path"] = os.environ["VS_SUPPORT_MASK"]
+            vocab_cfg["support_min_count"] = int(os.environ["VS_SUPPORT_MIN"])
+            print(f"# gen {tag}: SUPPORT MASK min_count={vocab_cfg['support_min_count']} "
+                  f"({vocab_cfg['support_mask_path']})", flush=True)
+        if os.environ.get("VS_PREWARP", "0") == "1":
+            _tp = float(os.environ.get("SAFETY_TOP_P", "0.9"))
+            _tk = int(os.environ.get("SAFETY_TOP_K", "-1"))
+            if _tp < 1.0 or _tk > 0:
+                raise SystemExit(f"!! VS_PREWARP=1 requires SAFETY_TOP_P=1.0 and SAFETY_TOP_K=-1 "
+                                 f"(got {_tp}/{_tk}): the runner applies the deployed warp itself, "
+                                 f"so the sampler must not truncate the masked distribution again.")
+            vocab_cfg["prewarp"] = True
+            vocab_cfg["prewarp_temp"] = float(os.environ.get("VS_PREWARP_TEMP", "1.0"))
+            vocab_cfg["prewarp_top_k"] = int(os.environ.get("VS_PREWARP_TOP_K", "-1"))
+            vocab_cfg["prewarp_top_p"] = float(os.environ.get("VS_PREWARP_TOP_P", "1.0"))
+            print(f"# gen {tag}: PREWARP Q-after-sampler-warp "
+                  f"(temp={vocab_cfg['prewarp_temp']} top_k={vocab_cfg['prewarp_top_k']} "
+                  f"top_p={vocab_cfg['prewarp_top_p']}); sampler warp disabled", flush=True)
         # ACTION-ALIGNED HIDDEN CAPTURE (VS_VOCAB_DUMP_HIDDEN=1). Needed by the severity number
         # (per-step realized-token P(unsafe) on never-intervene rollouts) and by head-scored
         # best-of-k. Costs GPU memory that grows with tokens generated, so it is opt-in.
