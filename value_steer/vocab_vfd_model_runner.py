@@ -103,9 +103,6 @@ class VocabVFDModelRunner(GPUModelRunner):
         self.prewarp_temp: float = float(cfg.get("prewarp_temp", 1.0))
         self.prewarp_top_k: int = int(cfg.get("prewarp_top_k", -1))
         self.prewarp_top_p: float = float(cfg.get("prewarp_top_p", 1.0))
-        if self.prewarp and self.runner_top_p > 0.0:
-            raise ValueError("prewarp and runner_top_p both set: two runner-side warps of the same "
-                             "distribution; pick one")
         self._prefilt_rows = 0
         self._prefilt_blocked = 0
         # TRUNCATION CONTROL (mechanism test for the kernel headline). When `runner_top_p` is set the
@@ -120,6 +117,14 @@ class VocabVFDModelRunner(GPUModelRunner):
         if self.truncate_boundary and self.runner_top_p <= 0.0:
             raise ValueError("truncate_boundary requires runner_top_p (the nucleus whose boundary "
                              "token is dropped); set it and issue requests with top_p=1.0")
+        # NOTE placement: this check READS runner_top_p, so it must live AFTER the assignment
+        # above. It was originally written in the prewarp config block higher up, where
+        # `self.prewarp and ...` short-circuits whenever prewarp is off -- so every test passed and
+        # it would have raised AttributeError at engine init on the FIRST prewarp arm. Same shape as
+        # the arch=None trap: a guard that only fires on the first arm that uses the feature.
+        if self.prewarp and self.runner_top_p > 0.0:
+            raise ValueError("prewarp and runner_top_p both set: two runner-side warps of the same "
+                             "distribution; pick one")
         # CONDITIONAL ACTIVATION STEERING (B1/B2). `h <- h - gamma*v` at the post-final-norm site,
         # applied ONLY on rows where the safety head fires -- so it is a like-for-like baseline
         # against the filter rather than against unconditional steering.

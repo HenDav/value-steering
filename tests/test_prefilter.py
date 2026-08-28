@@ -81,3 +81,34 @@ def test_guards_compose_as_intersection():
     seq = apply_prefilter(apply_prefilter(z, a1), a2)
     both = apply_prefilter(z, a1 & a2)
     assert torch.equal(seq, both)
+
+
+# --------------------------------------------------------------------------- #
+# init-ordering trap: a guard that only fires on the first arm that uses it    #
+# --------------------------------------------------------------------------- #
+def test_config_checks_read_only_assigned_attributes():
+    """The prewarp/runner_top_p consistency check READS runner_top_p, so it must be placed AFTER
+    that assignment in __init__. It was originally written above it: `self.prewarp and ...`
+    short-circuits whenever prewarp is off, so the whole suite passed while the check would have
+    raised AttributeError at engine init on the FIRST prewarp arm -- after a queue wait, on exactly
+    the arms it exists to protect. Same shape as the arch=None trap.
+
+    Reads the SOURCE rather than importing: the runner imports vLLM, which the CPU-only test
+    environment does not have, and the ordering is what actually broke.
+    """
+    import os
+    src = open(os.path.join(os.path.dirname(__file__), "..", "value_steer",
+                            "vocab_vfd_model_runner.py")).read().split("\n")
+
+    def first(pred):
+        return next((i for i, l in enumerate(src) if pred(l)), None)
+
+    assign_rtp = first(lambda l: "self.runner_top_p: float" in l)
+    assign_pw = first(lambda l: "self.prewarp: bool" in l)
+    read = first(lambda l: "if self.prewarp and self.runner_top_p" in l
+                 and not l.strip().startswith("#"))
+    assert assign_rtp is not None, "runner_top_p assignment not found"
+    assert assign_pw is not None, "prewarp assignment not found"
+    assert read is not None, "prewarp/runner_top_p consistency check not found"
+    assert read > assign_rtp, "check runs BEFORE runner_top_p is assigned (AttributeError on prewarp arms)"
+    assert read > assign_pw, "check runs BEFORE prewarp is assigned"
