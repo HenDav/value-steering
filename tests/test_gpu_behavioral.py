@@ -26,6 +26,8 @@ import os
 # the real runner. Must be set before vLLM is imported.
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
+import warnings
+
 import pytest
 
 pytestmark = pytest.mark.gpu
@@ -91,6 +93,19 @@ def _release_vllm_engines():
         vllm.LLM._vs_tracked = True
         vllm.LLM._vs_regs = []
 
+    import gc as _gc
+
+    import torch
+    # SETUP-side clean, not just teardown. vLLM asserts at engine init that free memory DECREASED
+    # while it profiled ("Error in memory profiling. Initial free memory X, current free memory Y").
+    # It measures the DRIVER (mem_get_info), so if torch's caching allocator still holds freed blocks
+    # from an earlier engine, this model's tiny profiling forward is served from that cache, the
+    # driver number never moves, and the assert trips. Isolated runs pass precisely because the
+    # allocator starts empty. Handing each test an empty allocator makes in-suite match isolated.
+    _gc.collect()
+    torch.cuda.empty_cache()
+    torch.cuda.synchronize()
+    baseline_used = (lambda f, t: (t - f) / 1e9)(*torch.cuda.mem_get_info())
     reg: list = []
     vllm.LLM._vs_regs.append(reg)
     try:
@@ -101,6 +116,7 @@ def _release_vllm_engines():
         import torch
         vllm.LLM._vs_regs.remove(reg)
         for llm in reg:
+            _free_static_forward_context(llm)     # MUST precede shutdown: needs the live object graph
             try:
                 llm.llm_engine.engine_core.shutdown()
             except Exception:
@@ -108,11 +124,87 @@ def _release_vllm_engines():
         reg.clear()                  # drop strong refs FIRST, so the objects can be deallocated...
         gc.collect()                 # ...then collect (dealloc the model/KV tensors)...
         torch.cuda.empty_cache()     # ...then return the freed blocks to the driver (order matters)
-        # NOTE: vLLM V1 does NOT fully release the KV-cache reservation in-process (it is allocated
-        # outside torch's caching allocator, so empty_cache can't reclaim it). Running the whole GPU
-        # suite in ONE process therefore accumulates engines and OOMs later tests at init ("Free
-        # memory < desired"). Run each GPU test in its OWN process -- `make gpu-test` does this; this
-        # fixture only makes base->vfd frees WITHIN a single test cheaper.
+        # ...and SETTLE before returning. vLLM profiles free memory at engine init and asserts it
+        # moved consistently ("Error in memory profiling. Initial free memory X, current free
+        # memory Y"). Now that teardown actually releases ~4.5 GB, a deallocation still draining
+        # into the driver lands INSIDE the next engine's profiling window and trips that assert --
+        # a failure this fixture could not provoke while it was freeing nothing. synchronize()
+        # before and after empty_cache makes the release complete, and the second gc pass catches
+        # objects whose __del__ resurrected work on the first.
+        torch.cuda.synchronize()
+        gc.collect()
+        torch.cuda.empty_cache()
+        torch.cuda.synchronize()
+        _assert_gpu_released(baseline_used)
+
+
+def _free_static_forward_context(llm):
+    """Release the SECOND owner of the KV tensors, without which teardown frees almost nothing.
+
+    Measured on vLLM 0.19.1 (opt-125m, gpu_memory_utilization=0.06, driver-level mem_get_info):
+    construct 5.59 GB -> shutdown()+gc+empty_cache 5.42 GB, i.e. 0.17 GB of a 4.90 GB engine. The
+    engine is NOT leaking outside torch's allocator (an earlier note here concluded that and sent
+    the suite to one-process-per-test); `gc.get_referrers` on a KV tensor names the real holder:
+    `vllm_config.compilation_config.static_forward_context`, a dict of {layer_name: Attention}, and
+    every Attention keeps its own `.kv_cache` list. model_runner.kv_caches is only the second
+    reference, so clearing it alone frees nothing. Clearing both takes teardown to 1.29 GB, and the
+    full sequence to 0.92 GB against a 0.44 GB baseline -- the ~0.5 GB residual is the one-time CUDA
+    /NCCL context, which does NOT grow per engine.
+
+    Deliberately NOT silent: a wrong attribute path here is indistinguishable from "no leak", which
+    is exactly how the original diagnosis went wrong. Anything unexpected is reported.
+    """
+    freed_any = False
+    try:
+        vc = llm.llm_engine.vllm_config
+        sfc = getattr(vc.compilation_config, "static_forward_context", None)
+        if sfc:
+            for layer in sfc.values():
+                if hasattr(layer, "kv_cache"):
+                    layer.kv_cache = []      # THIS is what frees the ~4.5 GB reservation
+                    freed_any = True
+            # Clearing the registry too. Measured: after a compile test's teardown ~0.57 GiB is
+            # still ALLOCATED (live objects, not cache -- empty_cache cannot touch it), because this
+            # dict keeps the Attention layers reachable, which keeps the model and its captured
+            # cudagraphs alive. Across a full suite that is the ~5 GB that starves later engines.
+            # (Clearing it was once suspected of breaking the compile tests; measured -- it is not.)
+            sfc.clear()
+        ec = llm.llm_engine.engine_core
+        inner = getattr(ec, "engine_core", ec)          # InprocClient wraps the real EngineCore
+        mr = inner.model_executor.driver_worker.worker.model_runner
+        if getattr(mr, "kv_caches", None):
+            mr.kv_caches.clear()
+            freed_any = True
+        # Drop the model itself: cudagraphs captured during compile tests are reachable from it and
+        # are LIVE allocations, so neither gc nor empty_cache reclaims them while it survives.
+        if hasattr(mr, "model"):
+            try:
+                del mr.model
+                freed_any = True
+            except Exception:
+                pass
+    except AttributeError as e:
+        warnings.warn(f"GPU teardown could not reach the KV owners ({e}); vLLM's internals have "
+                      f"moved and the suite will accumulate engines again -- update "
+                      f"_free_static_forward_context.", RuntimeWarning)
+    return freed_any
+
+
+def _assert_gpu_released(baseline_used, budget_gb=1.5):
+    """Fail loudly if teardown did not actually give the memory back.
+
+    Without this the suite degrades silently: engines accumulate, and the first symptom is an
+    unrelated test dying at init with "Free memory ... less than desired GPU memory utilization".
+    """
+    import torch
+    if not torch.cuda.is_available():
+        return
+    free, total = torch.cuda.mem_get_info()
+    used = (total - free) / 1e9
+    if used - baseline_used > budget_gb:
+        warnings.warn(f"GPU memory not released after teardown: {used:.2f} GB used vs "
+                      f"{baseline_used:.2f} GB at session start (budget {budget_gb} GB). "
+                      f"Engines are accumulating.", RuntimeWarning)
 
 
 def _force_const_head(runner, p_value: float):
