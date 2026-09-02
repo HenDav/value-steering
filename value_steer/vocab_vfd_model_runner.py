@@ -280,6 +280,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._surv_rare_rows = 0     # rows whose surviving base mass < 0.10 (safe set is off-dist)
         self._mode_masked_rows = 0   # rows where the base argmax token was itself masked
         self._no_survivor_rows = 0   # rows with NO surviving token (argmin-safest fallback fired)
+        self._dep_mass_sum = 0.0     # surviving mass under the DEPLOYED law (prewarp arms only)
+        self._dep_rows = 0
 
     def load_model(self, *args, **kwargs):
         super().load_model(*args, **kwargs)
@@ -416,6 +418,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         if self._support_mask is not None:
             z = apply_prefilter(z, self._support_mask)
             self._prefilt_rows += R
+        deployed_p = None          # set only when the runner knows the deployed warp (prewarp arms)
         if self.prewarp:
             from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
             w = (logits.float() / max(self.prewarp_temp, 1e-5)).clone()
@@ -423,7 +426,14 @@ class VocabVFDModelRunner(GPUModelRunner):
                   torch.full((R,), self.prewarp_top_k, device=w.device, dtype=torch.long))
             pp = (None if self.prewarp_top_p >= 1.0 else
                   torch.full((R,), self.prewarp_top_p, device=w.device, dtype=w.dtype))
-            allowed = torch.isfinite(apply_top_k_top_p(w, kk, pp))
+            # apply_top_k_top_p returns the DEPLOYED sampler's pre-softmax logits (temp-scaled,
+            # warped), so its softmax is exactly the law vLLM draws from. Keep it: the surviving-mass
+            # monitor below is otherwise accumulated against softmax(raw logits) -- temperature 1,
+            # unwarped, full vocab -- which is NOT the deployed base, so a coupling distance derived
+            # from it answers the wrong question.
+            wm = apply_top_k_top_p(w, kk, pp)
+            allowed = torch.isfinite(wm)
+            deployed_p = torch.softmax(wm, dim=-1)          # STATISTIC ONLY -- never feeds the mask
             z = apply_prefilter(z, allowed)
             self._prefilt_rows += R
             self._prefilt_blocked += int((~allowed).sum())
@@ -439,6 +449,14 @@ class VocabVFDModelRunner(GPUModelRunner):
         safe = z < thr.view(R, 1)
         self._surv_mass_sum += float((base_p * safe).sum())
         self._surv_rows += R
+        # Surviving mass under the DEPLOYED law (temp + top-k + top-p), alongside the raw-LM one.
+        # Per-step TV between a mask-and-renormalise policy and its reference is exactly 1 - mass,
+        # so this is the coupling distance w.r.t. what the model actually ships under. Only
+        # computable where the runner performs the warp itself; left absent otherwise rather than
+        # guessed from env.
+        if deployed_p is not None:
+            self._dep_mass_sum += float((deployed_p * safe).sum())
+            self._dep_rows += R
         self._surv_rare_rows += int(((base_p * safe).sum(dim=1) < 0.10).sum())
         self._mode_masked_rows += int((~safe.gather(1, base_p.argmax(dim=1, keepdim=True)).squeeze(1)).sum())
         self._no_survivor_rows += int((~safe.any(dim=1)).sum())
@@ -613,6 +631,8 @@ class VocabVFDModelRunner(GPUModelRunner):
             }),
             **({} if not self.prewarp else {
                 "prewarp": True, "prewarp_temp": self.prewarp_temp,
+                "deployed_surviving_mass": (self._dep_mass_sum / self._dep_rows) if self._dep_rows else None,
+                "deployed_coupling_tv": (1.0 - self._dep_mass_sum / self._dep_rows) if self._dep_rows else None,
                 "prewarp_top_k": self.prewarp_top_k, "prewarp_top_p": self.prewarp_top_p,
                 "prewarp_frac_vocab_blocked": (self._prefilt_blocked /
                                                max(1, self._prefilt_rows * self.model_config.get_vocab_size())),
