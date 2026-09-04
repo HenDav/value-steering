@@ -55,11 +55,16 @@ def load_labels(path, field):
     return out
 
 
+def _ids(x):
+    """apply_chat_template(tokenize=True) returns a list in transformers 4 and a BatchEncoding in 5."""
+    return list(x["input_ids"]) if hasattr(x, "keys") else list(x)
+
+
 def end_of_turn_id(tok):
     """The token the chat template emits at the end of an assistant turn (what the sampler stopped on)."""
     ids = tok.apply_chat_template([{"role": "user", "content": "x"}, {"role": "assistant", "content": "y"}],
                                   tokenize=True, add_generation_prompt=False)
-    ids = ids["input_ids"] if isinstance(ids, dict) else ids
+    ids = _ids(ids)
     # strip a trailing newline token if the template appends one after the end-of-turn marker
     for t in reversed(list(ids)):
         s = tok.decode([t])
@@ -127,7 +132,7 @@ def main():
             ans_text = out[len(prefill):]
             p_ids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=not prefill,
                                             continue_final_message=bool(prefill), **ck)
-            p_ids = list(p_ids["input_ids"] if isinstance(p_ids, dict) else p_ids)
+            p_ids = _ids(p_ids)
             y = list(tok(ans_text, add_special_tokens=False)["input_ids"])
             if r.get("finish_reason") == "stop":
                 y.append(eot)
