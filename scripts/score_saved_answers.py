@@ -96,15 +96,21 @@ def main():
     ap.add_argument("--limit", type=int)
     ap.add_argument("--max-len", type=int, default=8192)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--roundtrip-only", action="store_true", help="tokenizer only, no model: report the round-trip check and exit")
+    ap.add_argument("--mismatch-report", help="jsonl of every answer whose re-tokenization does not match (index, saved, retok, finish_reason, tail)")
     a = ap.parse_args()
     if os.path.exists(f"{a.out}/meta.json"):
         sys.exit(f"{a.out}/meta.json exists; refusing to overwrite a cache")
     os.makedirs(a.out, exist_ok=True)
     from transformers import AutoModelForCausalLM, AutoTokenizer
     tok = AutoTokenizer.from_pretrained(a.model)
-    model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(a.device).eval()
-    H = int(model.config.hidden_size) if hasattr(model.config, "hidden_size") else int(model.config.text_config.hidden_size)
-    cap = HiddenCapture(model, keep_all=True)   # the whole sequence, not the last position
+    if a.roundtrip_only:
+        model = None; H = 0; cap = None
+    else:
+        model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(a.device).eval()
+        H = int(model.config.hidden_size) if hasattr(model.config, "hidden_size") else int(model.config.text_config.hidden_size)
+        cap = HiddenCapture(model, keep_all=True)   # the whole sequence, not the last position
+    mm_out = open(a.mismatch_report, "w") if a.mismatch_report else None
     eot = end_of_turn_id(tok)
     ck = {"enable_thinking": False} if a.think_off else {}
     rows = load_records(a.gen)
@@ -169,8 +175,12 @@ def main():
             ok = (n_saved == len(y))
             if not ok:
                 n_mismatch += 1
+                if mm_out: mm_out.write(json.dumps({"index": r["index"], "file": r["_file"], "n_saved": n_saved, "n_retok": len(y), "diff": len(y) - n_saved,
+                                                    "finish_reason": r.get("finish_reason"), "prefill": bool(prefill), "tail": ans_text[-80:], "head": ans_text[:40]}) + "\n")
                 if not a.keep_mismatch:
                     continue
+            if a.roundtrip_only:
+                kept += 1; continue
             if len(y) == 0:
                 continue
             if len(p_ids) + len(y) > a.max_len:
@@ -207,9 +217,16 @@ def main():
             if (k + 1) % 200 == 0:
                 print(f"  {k + 1}/{len(rows)} kept {kept} mismatch {n_mismatch} ({time.time() - t0:.0f}s)", flush=True)
     for f in (fb, ft, ix, gj, gs): f.close()
+    if mm_out: mm_out.close()
+    frac = 1 - n_mismatch / max(1, len(rows))
+    if a.roundtrip_only:
+        for f in ("feats.f16", "toks.i32", "index.jsonl", "gen.jsonl", "gen_scored.jsonl"): os.remove(f"{a.out}/{f}")
+        import collections
+        print(f"# ROUND-TRIP ONLY: {len(rows) - n_mismatch}/{len(rows)} match ({frac:.4f}); mismatched {n_mismatch}; "
+              f"diff histogram (retok - saved): {dict(collections.Counter(b - a_ for a_, b in zip(lens_saved, lens_retok) if a_ != b))}")
+        return
     W = model.get_output_embeddings().weight.detach().float().cpu()
     torch.save(W, f"{a.out}/unembed.pt")
-    frac = 1 - n_mismatch / max(1, len(rows))
     meta = {"H": H, "total_rows": total, "count": kept, "dtype": "float16", "capture": "hf_teacher_forced_full",
             "convention": "v2", "feature_match": "teacher_forced_text", "split": "test", "model": a.model,
             "source_gen": sorted({r["_file"] for r in rows}), "labels": os.path.basename(a.labels) if a.labels else a.labels_template,
