@@ -82,6 +82,7 @@ def main():
                     help="per gen file: its own tags file (seeds share prompt indices, so labels must be joined per file); "
                          "{dir} = the gen file's directory, {stem} = its name without 'gen_' and '.jsonl'")
     ap.add_argument("--label-field", default="lg_pair_unsafe")
+    ap.add_argument("--no-labels", action="store_true", help="write label -1 for every answer; a labeller (e.g. ss_label_native_cache.py) fills them afterwards")
     ap.add_argument("--population", choices=["pos", "neg"], help="stamp every record's population (only for a file that IS one population, e.g. the SaladAttack held-out share)")
     ap.add_argument("--population-from", help="FILE:FIELD[:POSVALUE] -- per-row population read from the source file's own field, keyed by prompt "
                     "(WildJailbreak test files mix 2000 adversarial_harmful with 210 adversarial_benign look-alikes; a global stamp would "
@@ -139,7 +140,9 @@ def main():
     if a.limit: rows = rows[: a.limit]
     # labels: one file for all, or one file per gen file (three seeds share prompt indices)
     labels_by_file = {}
-    if a.labels:
+    if a.no_labels:
+        for r in rows: labels_by_file.setdefault(r["_file"], {})
+    elif a.labels:
         shared = load_labels(a.labels, a.label_field)
         for r in rows: labels_by_file.setdefault(r["_file"], shared)
     else:
