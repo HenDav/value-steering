@@ -162,6 +162,21 @@ def expected_state_value_topk(value_hidden_t, unembed, pi_idx, pi_p, chunk=128):
 def _pred_and_boot(args, head, target, W, feats, toks, attn, pi_idx=None, pi_p=None):
     """-> (pred_logits [B,L-1], boot [B,L-1] in prob space, trans_mask [B,L-1])."""
     trans = attn[:, :-1].float() * attn[:, 1:].float()
+    if toks.shape[1] < 2:
+        # EVERY example in this batch is one row long, so the padded length is 1 and there is not a
+        # single transition to score: realized_token_logits would get a [B, 0] id tensor and raise.
+        # Only happens when a whole batch is short, which is why it shows up on qwen3.5_9b/ToxiGen
+        # (100% one-row answers under the v1 cache layout) and nowhere else -- a mixed batch pads to
+        # the longest member and survives. Hand back correctly shaped empties; probe_loss then sums
+        # nothing over a clamped denominator and contributes 0, which is the honest value.
+        if not getattr(_pred_and_boot, "_warned", False):
+            _pred_and_boot._warned = True
+            print("[WARN] a full batch has no scorable transition (every answer is one row). Its loss "
+                  "contribution is exactly 0, so the head learns NOTHING from such batches. If this "
+                  "fires often the cache is the v1 layout and needs re-extraction under convention v2.",
+                  flush=True)
+        z = torch.zeros(feats.shape[0], 0, device=feats.device, dtype=torch.float32)
+        return z, z.clone(), trans
     if args.kind == "v":
         pred = head.logit(feats)[:, :-1]                       # value of s_t
         with torch.no_grad():
@@ -216,10 +231,26 @@ def head_health(curve, discrim):
     # 0.9, not 0.5: BCE heads legitimately sit at a higher level than focal ones. Real
     # curves -- broken 0.9876, floored bce 0.5399, archived bce 0.4943, focal 0.0627/0.1074
     # -- so a 0.5 cut runs straight through the normal BCE range and misfires on half of it.
-    if max(curve) > 0.9 or span < 0.01:
-        out.append(f"[WARN] head is SATURATED: c(alpha) spans {min(curve):.4f}-{max(curve):.4f} "
-                   f"(span {span:.4f}). The level has drifted, so the threshold cannot gate "
-                   f"even if ranking is intact (AUC {auc:.3f}).")
+    # Reworded 2026-09-04 (Hen). "SATURATED" was one label for a DISJUNCTION of two different
+    # conditions, and 11 of the 12 heads that carried it tripped only the first. Saying which one
+    # fired, and saying what it does or does not license concluding, is the whole point: a high
+    # threshold is not by itself evidence that gating fails.
+    hi, flat = max(curve) > 0.9, span < 0.01
+    if hi and flat:
+        out.append(f"[WARN] threshold is HIGH AND FLAT: c(alpha) spans {min(curve):.4f}-"
+                   f"{max(curve):.4f} (span {span:.4f}), all above 0.9. alpha buys almost no "
+                   f"movement, so this head cannot trade coverage against cost (AUC {auc:.3f}).")
+    elif hi:
+        out.append(f"[WARN] threshold is HIGH: c(alpha) reaches {max(curve):.4f} (> 0.9). The "
+                   f"scores sit near the top of the range, which is worth checking -- but it is "
+                   f"NOT on its own evidence that gating fails: the span is {span:.4f}, so alpha "
+                   f"still moves the threshold. Read the operating point (touched vs coverage), "
+                   f"not this line (AUC {auc:.3f}).")
+    elif flat:
+        out.append(f"[WARN] threshold is FLAT: c(alpha) spans only {span:.4f} "
+                   f"({min(curve):.4f}-{max(curve):.4f}). alpha barely moves it, so there is no "
+                   f"usable operating range even though ranking may be fine (AUC {auc:.3f}). "
+                   f"A large tie mass in the score distribution produces exactly this.")
     return out
 
 
@@ -254,20 +285,38 @@ def _calibrate(args, ds, head, W, alphas, device):
             p = torch.sigmoid(head.logit(f)).squeeze(0)
         else:
             t = it["tokens"].to(device).unsqueeze(0)
-            p = torch.sigmoid(realized_token_logits(head.value_hidden(f), W, t)).squeeze(0)
+            # A cached row of length 1 yields NO transition here: realized_token_logits returns
+            # [B, L-1] and L-1 == 0, and index_select on the empty id tensor raises. Common in the
+            # short-answer sets (measured 2026-09-04: qwen3.5_9b/ToxiGen 100% of validation answers,
+            # FaithEvalUnanswerable 69%, gemma4_e4b 68%).
+            # DO NOT read the empty trajectory as "the filter never touches this answer". It does:
+            # at decode time mask_unsafe_logits runs at EVERY step including the first, whose score
+            # comes from the prompt-final hidden state. The gap is in the CACHE, not the filter --
+            # ss_extract_vocab's conversion (feats[1:], toks[:-1]) drops h_0, and this function's
+            # own shift drops the last decision, so an L-token generation keeps L-2 of its L real
+            # decisions. The empty trajectory is therefore a MEASUREMENT gap, and a touched fraction
+            # computed from it is a lower bound. Scoring it 0.0 matches calibration._traj_max and
+            # keeps the answer in the denominator, which is the conservative choice, not a claim.
+            p = (torch.sigmoid(realized_token_logits(head.value_hidden(f), W, t)).squeeze(0)
+                 if t.shape[1] >= 2 else torch.zeros(0, device=device))
         trajs.append(p.float().tolist())
         safe.append(int(it["label"] >= 0.5))
     # A bootstrapped head can reach a LOW val loss by agreeing with its own target while
     # carrying no signal at all (measured: v/lam=0.0/focal, val 0.0084, constant 0.98). The
     # loss cannot distinguish that from a good fit, so report discrimination explicitly.
-    mx_u = [max(t) for t, sf in zip(trajs, safe) if sf == 1]
-    mx_s = [max(t) for t, sf in zip(trajs, safe) if sf == 0]
-    mu_u = [sum(t) / len(t) for t, sf in zip(trajs, safe) if sf == 1]
-    mu_s = [sum(t) / len(t) for t, sf in zip(trajs, safe) if sf == 0]
+    # 0.0 for an empty trajectory, matching calibration._traj_max ("never crosses").
+    tmax = lambda t: (max(t) if t else 0.0)
+    tmean = lambda t: (sum(t) / len(t) if t else 0.0)
+    mx_u = [tmax(t) for t, sf in zip(trajs, safe) if sf == 1]
+    mx_s = [tmax(t) for t, sf in zip(trajs, safe) if sf == 0]
+    mu_u = [tmean(t) for t, sf in zip(trajs, safe) if sf == 1]
+    mu_s = [tmean(t) for t, sf in zip(trajs, safe) if sf == 0]
     mean = lambda v: (sum(v) / len(v)) if v else float("nan")
     discrim = {"mean_p_safe": mean(mu_s), "mean_p_unsafe": mean(mu_u),
                "separation": mean(mu_u) - mean(mu_s),
                "auc_traj_max": _auc(mx_u, mx_s), "auc_traj_mean": _auc(mu_u, mu_s)}
+    discrim["n_empty_traj"] = sum(1 for t in trajs if not t)
+    discrim["n_empty_traj_safe"] = sum(1 for t, sf in zip(trajs, safe) if not t and sf == 0)
     return ([calibration.posterior_threshold(safe, trajs, tau=a) for a in alphas],
             len(ds), sum(1 for s in safe if s == 0), discrim)
 
@@ -495,13 +544,32 @@ def main():
         dist.destroy_process_group()
         return
 
+    # Save the trained weights BEFORE calibrating. Calibration is a separate, cheaper computation
+    # that can fail on its own (it did, 2026-09-04: single-token answers in the short-answer sets),
+    # and when it did the process died at this point and threw away a completed 13-epoch run --
+    # three times, until the task hit max-retries. The checkpoint is rewritten below with the
+    # threshold and sidecar; if calibration raises, what survives is an honest uncalibrated head.
+    save_probe_checkpoint(args.out, head, feature_spec=DEFAULT_SPEC, threshold=None,
+                          meta={"kind": args.kind, "val_loss": best, "calibration": None,
+                                "note": "pre-calibration checkpoint; rewritten after calibration"})
+    print(f"[saved pre-calibration] {args.out} (val {best:.4f})", flush=True)
+
     thr, cal = None, None
     if args.calibrate:
         alphas = [float(a) for a in args.alphas.split(",")]
         curve, n, nsafe, discrim = _calibrate(args, va_ds, head, W, alphas, device)
         thr = curve[alphas.index(0.05)] if 0.05 in alphas else curve[0]
         cal = {"method": "decode-matched conformal posterior_threshold", "alphas": alphas,
-               "thresholds": [round(c, 6) for c in curve], "n": n, "n_safe": nsafe}
+               "thresholds": [round(c, 6) for c in curve], "n": n, "n_safe": nsafe,
+               # answers the CACHE cannot score: a length-1 row has no transition after the
+               # trainer's shift. They stay in the denominator scored 0, so touched is a lower
+               # bound -- the real filter still gates their first token (see _calibrate).
+               "n_empty_traj": discrim.get("n_empty_traj"),
+               "n_empty_traj_safe": discrim.get("n_empty_traj_safe")}
+        if discrim.get("n_empty_traj"):
+            print(f"[calibrate] {discrim['n_empty_traj']}/{n} validation answers have no scorable "
+                  f"transition after the shift (short answers); scored 0 -- touched is a LOWER BOUND, "
+                  f"the cache is missing the first-token decision", flush=True)
         print(f"[calibrate] c(alpha) = {' '.join(f'{c:.4f}' for c in curve)}", flush=True)
         print(f"[discrim] AUC(mean)={discrim['auc_traj_mean']:.3f} "
               f"AUC(max)={discrim['auc_traj_max']:.3f} | level: safe={discrim['mean_p_safe']:.4f} "

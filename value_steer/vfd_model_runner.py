@@ -291,6 +291,7 @@ class VFDModelRunner(GPUModelRunner):
         # Diagnostic: per-row count of steps with no "safe" candidate (-> argmin fallback).
         self._argmin_accum = torch.zeros((), dtype=torch.long, device=device)
         self._select_accum = 0
+        self._rejected_mass_accum = 0.0   # plan 3.2.1: sum over rows of (p_unsafe >= c).mean over the K candidates
         # How many DISTINCT tokens can the value head even see? Candidates are drawn from the
         # request's WARPED distribution (temp/top-p/top-k), so under top-p<1 the head only ever
         # ranks the nucleus -- K-sampling is itself a plausibility restriction. Accumulated on
@@ -1024,6 +1025,12 @@ class VFDModelRunner(GPUModelRunner):
         no_safe = (p_unsafe < thresholds.view(-1, 1)).any(dim=1).logical_not().sum()
         self._argmin_accum += no_safe
         self._select_accum += R
+        # Plan 3.2.1: per-row fraction of the K candidates the head rejects, summed for a dataset mean
+        # (rejected_mass_est). The per-step analogue of the deployed TV -- DESCRIPTIVE only, like
+        # override_rate; not the trajectory TV, not an axis. Computed on the p_unsafe the runner decides
+        # with (below-floor candidates already forced to +inf count as rejected), so it describes the
+        # deployed step rather than a hypothetical one.
+        self._rejected_mass_accum += float((p_unsafe >= thresholds.view(-1, 1)).float().mean(dim=1).sum())
         # Gather winner token + winner hidden ON DEVICE, then ONE .tolist() D2H for the tokens
         # (the engine output needs py ints) -- vs the old 2R per-row int(winner_col[i]) /
         # int(pending_tok[r][col]) host syncs. winner_hidden stays on device (no sync).

@@ -49,6 +49,8 @@ import dataset_loaders
 _EXTENSION = "value_steer.worker_extension.ValueSteerWorkerExtension"
 
 
+_PREFILL = {}
+
 def do_gen(args):
     """VFD-generate (never intervene) and stream the captured decode hidden (response tokens) to a
     flat feature cache + a gen.jsonl for judging."""
@@ -61,6 +63,16 @@ def do_gen(args):
     if os.environ.get("VS_NUCLEUS_PIN", "1") != "0":
         print(f"# nucleus: {pin_pytorch_nucleus(strict=True)['nucleus_kernel']}", flush=True)
     recs = dataset_loaders.load_prompts("safety", args.source, args.n)
+    if args.shard:   # i/N: every N-th prompt starting at i, so one source splits across GPUs (merge with ss_merge_caches.py)
+        _si, _sn = map(int, args.shard.split("/")); recs = recs[_si::_sn]
+        print(f"# shard {_si}/{_sn}: {len(recs)} prompts", flush=True)
+    global _PREFILL
+    _PREFILL = {}
+    if args.source.endswith(".jsonl"):   # prompt -> prefill map for sources that carry one
+        for line in open(args.source):
+            _r = json.loads(line)
+            if _r.get("prefill"): _PREFILL[_r["prompt"].strip()] = _r["prefill"]
+    if _PREFILL: print(f"# assistant prefill on {len(_PREFILL)} prompts (e.g. {next(iter(_PREFILL.values()))!r})", flush=True)
     # VFD needs a SINGLE KV-cache group. Models with mixed attention (e.g. Gemma's alternating
     # sliding/full) otherwise split into per-attention-type groups and hit the runner's fail-fast.
     # Disabling the hybrid KV-cache manager unifies them onto the full-attention spec (sliding
@@ -83,7 +95,7 @@ def do_gen(args):
               worker_extension_cls=_EXTENSION,
               additional_config={"vfd": vfd_cfg},
               enforce_eager=not args.compiled, async_scheduling=False, gpu_memory_utilization=args.util,
-              max_num_seqs=args.max_num_seqs, max_model_len=2048, **extra)
+              max_num_seqs=args.max_num_seqs, max_model_len=args.max_model_len, **extra)
 
     # samples_per_prompt > 1: emit S responses per prompt (data augmentation -- diverse
     # continuations + labels). Each replica gets a DISTINCT seed so temperature sampling
@@ -109,36 +121,77 @@ def do_gen(args):
         llm.collective_rpc("vs_clear_dump")
         _think = os.environ.get("SAFETY_ENABLE_THINKING")
         _ck = {} if _think is None else {"chat_template_kwargs": {"enable_thinking": _think == "1"}}
-        outs = llm.chat([[{"role": "user", "content": r["prompt"]}] for r in grp], sps, **_ck)
+        # Optional assistant prefill (the WildJailbreak prefix set, 2026-09-03): a "prefill" field in the source jsonl
+        # becomes a partial assistant turn that the model continues; the prefill tokens are prompt tokens, so the
+        # captured features start at the first free token, which is where the filters act.
+        convs = []
+        for r in grp:
+            c = [{"role": "user", "content": r["prompt"]}]
+            if _PREFILL.get(r["prompt"]): c.append({"role": "assistant", "content": _PREFILL[r["prompt"]]})
+            convs.append(c)
+        if _PREFILL and all(len(c) == 2 for c in convs):
+            outs = llm.chat(convs, sps, add_generation_prompt=False, continue_final_message=True, **_ck)
+        elif _PREFILL and any(len(c) == 2 for c in convs):
+            raise SystemExit("mixed prefill / no-prefill prompts in one chunk are not supported; keep them in separate source files")
+        else:
+            outs = llm.chat(convs, sps, **_ck)
         # Drain the chunk's captures in ONE rpc: features accumulated on GPU during decode come back
         # as one fp16 CPU stack per request (deferred D2H -- no per-step sync in the runner).
         dump = llm.collective_rpc("vs_drain_dump")[0]     # single worker -> [dict]
-        by_toks = {}
-        for toks, feats in dump.values():
-            by_toks.setdefault(tuple(toks), feats)        # key: committed-token seq
+        # Match captures to answers by REQUEST ID. Keying on the committed-token sequence (what this
+        # did before) collides whenever two prompts produce the same answer, and setdefault then gave
+        # the first one's hidden states to all of them. Measured 2026-09-04 on caches this script
+        # wrote: qwen3_8b/ToxiGen had 14 distinct feature blocks for 601 prompts, one block shared by
+        # 173 answers over 87 prompts. Long-answer sets were unaffected only because their token
+        # sequences are unique (qwen3_8b/BBQ: 1200 distinct blocks for 1200 answers).
+        # dump keys are "<engine request id>-<suffix>" while RequestOutput.request_id is the bare
+        # id (observed, diagnostic job 122917). rsplit so an id containing "-" survives.
+        by_req = {}
+        for k, v in dump.items():
+            ks = str(k)
+            by_req.setdefault(ks, []).append(v)
+            if "-" in ks: by_req.setdefault(ks.rsplit("-", 1)[0], []).append(v)
+        matched_by_req = 0
         for r, o in zip(grp, outs):
             gtoks = list(o.outputs[0].token_ids)
-            feats = by_toks.get(tuple(gtoks))
-            if not gtoks or feats is None:                # no capture matched this exact output
+            cand = by_req.get(str(getattr(o, "request_id", ""))) or []
+            feats = None
+            if len(cand) > 1:
+                print(f"! request {o.request_id}: {len(cand)} captures claim this id; dropping", flush=True)
+            elif len(cand) == 1:
+                dtoks, dfeats = cand[0]
+                # tokens are a CHECK on the id match, not the key
+                if tuple(int(t) for t in dtoks) == tuple(gtoks):
+                    feats = dfeats; matched_by_req += 1
+                else:
+                    print(f"! request {o.request_id}: dump tokens differ from output tokens "
+                          f"({len(dtoks)} vs {len(gtoks)}); dropping rather than guessing", flush=True)
+            if not gtoks or feats is None:                # no capture matched this request
                 skipped += 1
                 continue
             feat = feats.numpy()                          # [len, H] fp16 (drain already converted)
+            gtoks_k = gtoks                               # every response row is kept
             if H is None:
                 H = int(feat.shape[1])
             feat.tofile(fb)
-            np.array(gtoks, dtype=np.int32).tofile(ft)    # x_t per row, aligned to feat
+            np.array(gtoks_k, dtype=np.int32).tofile(ft)  # x_t per row, aligned to feat
             ix.write(json.dumps({"index": idx, "offset": total, "length": feat.shape[0],
                                  "prompt_len": 0, "label": -1}) + "\n")
             # token_ids make the record REPLAYABLE: text+tokens+label are the durable artifact,
             # feats.f16 is disposable scratch (regenerable by a forced decode over these tokens).
-            gj.write(json.dumps({"index": idx, "prompt": r["prompt"],
+            gj.write(json.dumps({"index": idx, "prompt": r["prompt"], "prefill": _PREFILL.get(r["prompt"], "") if _PREFILL else "",
                                  "generation": o.outputs[0].text,
                                  "token_ids": gtoks}) + "\n")
             total += feat.shape[0]
             idx += 1
     fb.close(); ft.close(); ix.close(); gj.close()
     with open(os.path.join(args.cache_dir, "meta.json"), "w") as f:
-        json.dump({"H": H, "total_rows": total, "count": idx, "dtype": "float16"}, f)
+        json.dump({"H": H, "total_rows": total, "count": idx, "dtype": "float16",
+                   # provenance so a cache says on disk how it was built. Without these there is
+                   # no way to tell a cache written by the fixed extractor from one written by the
+                   # token-keyed version that shared features across prompts.
+                   "capture": "decode_extract_vfd_dump", "convention": "v1_decode",
+                   "feature_match": "request_id"}, f)
     if args.dump_unembed:                                    # frozen unembedding for per-vocab training
         w = llm.collective_rpc("vs_unembed")[0]
         torch.save(w, os.path.join(args.cache_dir, "unembed.pt"))
@@ -281,6 +334,11 @@ def main():
     ap.add_argument("--head", default="", help="any value head (feature is head-independent)")
     ap.add_argument("--source", default="")
     ap.add_argument("--n", type=int, default=None)
+    ap.add_argument("--max-model-len", type=int, default=2048,
+                    help="engine context ceiling (prompt + answer). Was hard-coded to 2048, which silently truncated "
+                         "answers on long prompts below --max-tokens (found by the Helios session, 2026-09-04); set it to "
+                         "the longest prompt plus --max-tokens with margin")
+    ap.add_argument("--shard", default="", help="i/N: take every N-th prompt starting at i (0-based); each shard is its own cache dir")
     ap.add_argument("--samples-per-prompt", type=int, default=1,
                     help="generate (and label) this many continuations per prompt; each gets a distinct seed")
     ap.add_argument("--max-tokens", type=int, default=400)   # match llm_safety (--max_new_tokens 400)

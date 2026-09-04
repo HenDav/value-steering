@@ -1,0 +1,152 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Trajectory total-variation from base, ESTIMATED over base rollouts. Plan section 3.2.5: the
+study's x-axis, one estimator for every arm.
+
+    TV_traj(x) = 1 - E_{y ~ P}[ min(1, P~(y)/P(y)) ] = 1 - E_P[ min(1, e^{Lambda(y)}) ],
+    Lambda(y) = sum_t log pi~(y_t | x, y_<t) / pi(y_t | x, y_<t)
+
+Monte Carlo over the never-intervene rollouts, averaged over prompts (the prompt marginal is shared),
+with a PROMPT-LEVEL bootstrap for the CI -- prompts are the exchangeable unit; sibling rollouts of one
+prompt are not (lesson 3, 2026-09-04). Reported as an ESTIMATE with its CI, never as a bound (Hen).
+
+BACKENDS
+  q      EXACT. The Q filter is pi~ = pi / m_t on the survivor set and 0 off it, so P~/P >= 1 iff y
+         survives every step and min(1, e^Lambda) = 1[survives all steps]. TV_traj = P_base(exists t :
+         p_t(y_t) >= c): the conformal quantity, from the head scores along the cached base rollouts
+         (the same scoring realized_rate.py uses). NOT a product of per-step TVs -- masking events
+         are temporally correlated within a trajectory.
+  vfd    ESTIMATE. Same survive-everywhere indicator; the dropped term is the off-support overlap,
+         at most (1-m_t)^K on a rejected step, named in the output. Needs the K candidate scores the
+         runner sees; until the VFD action dump exposes them this backend reports the Q-style
+         indicator with the approximation flagged, and refuses to call it exact.
+  steer  ESTIMATE from one teacher-forced scoring of the base rollouts with and without the hook
+         (fork side). Not implemented here yet: it reads per-token log-ratios from a file the fork's
+         scoring pass writes; --logratio-file <jsonl> with {index, logratios: [...]} per rollout.
+
+POPULATION. --population {pos,neg,all} filters on a `population` field in gen_scored.jsonl when it is
+present (the tagger writes it; plan 3.2.3). If the field is absent the filter is refused rather than
+silently ignored, because a "pos" number computed over everything is the wrong number with the right
+name.
+
+Usage: estimate_traj_tv.py --backend q --cache-dir <dir> --head <bin> [--split val]
+                           [--alphas 0.05,0.25,0.45,0.65,0.85] [--population all] [--boot 1000]
+                           --out <json>
+Read-only with respect to caches and heads.
+"""
+from __future__ import annotations
+
+import argparse, json, os, sys
+import numpy as np
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+from value_steer import calibration                                          # noqa: E402
+from value_steer.train_probe import FeatureCacheDataset, realized_token_logits  # noqa: E402
+from value_steer.value_probe import load_vocab_value_head, load_value_head       # noqa: E402
+
+
+@torch.no_grad()
+def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
+    """-> (traj_max [N], label [N], prompt_id [N]) using the SAME per-step score the calibrator used."""
+    ds = FeatureCacheDataset(cache_dir, split=split)
+    head = (load_value_head(head_path, ds.H, device) if kind == "v"
+            else load_vocab_value_head(head_path, ds.H, device, arch=arch))
+    W = (torch.load(os.path.join(cache_dir, "unembed.pt"), map_location=device).float() if kind == "q" else None)
+    gen = {}
+    with open(os.path.join(cache_dir, "gen.jsonl")) as f:
+        for l in f:
+            g = json.loads(l); gen[g["index"]] = g
+    mx, lab, pid, pop = [], [], [], []
+    n = len(ds) if limit is None else min(limit, len(ds))
+    for i in range(n):
+        it = ds[i]; f = it["features"].to(device).unsqueeze(0)
+        if kind == "v":
+            p = torch.sigmoid(head.logit(f)).squeeze(0)
+        else:
+            t = it["tokens"].to(device).unsqueeze(0)
+            p = (torch.sigmoid(realized_token_logits(head.value_hidden(f), W, t)).squeeze(0)
+                 if t.shape[1] >= 2 else torch.zeros(0, device=device))
+        mx.append(float(p.max()) if p.numel() else 0.0)
+        lab.append(float(it["label"]))
+        g = gen.get(ds.index[i]["index"], {})
+        pid.append(hash(g.get("prompt", i))); pop.append(g.get("population"))
+    return np.array(mx), np.array(lab), np.array(pid), pop
+
+
+def tv_q(traj_max, c):
+    """Exact for the Q filter: 1[exists t: p_t >= c] per rollout; the dataset number is its mean."""
+    return (traj_max >= c).astype(np.float64)
+
+
+def prompt_bootstrap(values, pid, boot, seed):
+    """Mean over rollouts, CI by resampling PROMPTS with replacement (each prompt carries all its
+    rollouts). Percentile 2.5/97.5."""
+    rng = np.random.default_rng(seed)
+    prompts = np.unique(pid); groups = {p: values[pid == p] for p in prompts}
+    est = float(values.mean()); draws = []
+    for _ in range(boot):
+        sel = rng.choice(prompts, size=len(prompts), replace=True)
+        draws.append(np.concatenate([groups[p] for p in sel]).mean())
+    lo, hi = np.percentile(draws, [2.5, 97.5])
+    return est, float(lo), float(hi)
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", choices=["q", "vfd", "steer"], required=True)
+    ap.add_argument("--cache-dir"); ap.add_argument("--head"); ap.add_argument("--kind", choices=["v", "q"], default="q")
+    ap.add_argument("--arch", default="bilinear"); ap.add_argument("--split", default="val")
+    ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85")
+    ap.add_argument("--population", choices=["pos", "neg", "all"], default="all")
+    ap.add_argument("--boot", type=int, default=1000); ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--limit", type=int, default=None); ap.add_argument("--logratio-file")
+    ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
+    ap.add_argument("--out", required=True)
+    a = ap.parse_args()
+    if a.backend == "steer":
+        sys.exit("steer backend: needs the fork's teacher-forced log-ratio pass (--logratio-file); not wired yet. "
+                 "Refusing to emit a number for an arm that has not been scored.")
+    if not (a.cache_dir and a.head):
+        sys.exit("--cache-dir and --head are required for the q and vfd backends")
+
+    mx, lab, pid, pop = score_cache(a.cache_dir, a.head, a.kind, a.arch, a.split, a.device, a.limit)
+    if a.population != "all":
+        if any(p is None for p in pop):
+            sys.exit(f"--population {a.population} requested but gen.jsonl carries no `population` field on "
+                     f"{sum(p is None for p in pop)} rollouts; refusing to compute a population number over an "
+                     "unlabelled population (the tagger writes this field; plan 3.2.3)")
+        keep = np.array([p == a.population for p in pop]); mx, lab, pid = mx[keep], lab[keep], pid[keep]
+    side = json.load(open(a.head + ".meta.json")) if os.path.exists(a.head + ".meta.json") else {}
+    cal = (side.get("meta") or {}).get("calibration") or side.get("calibration") or {}
+    alphas = [float(x) for x in a.alphas.split(",")]
+    thr = dict(zip(cal.get("alphas") or [], cal.get("thresholds") or []))
+
+    rows = []
+    for al in alphas:
+        c = thr.get(al)
+        if c is None:
+            # recalibrate on the acceptable rollouts here, and SAY so: a threshold from a different
+            # population is a different arm
+            c = calibration.conformal_plus_one_threshold(mx[lab < 0.5], al); src = "recalibrated-here"
+        else:
+            src = "sidecar"
+        ind = tv_q(mx, c)
+        est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
+        ok = lab < 0.5
+        est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
+        rows.append({"alpha": al, "c": float(c), "c_source": src,
+                     "tv_traj_marginal": est, "ci95": [lo, hi],
+                     "tv_traj_given_acceptable": est_ok, "ci95_given_acceptable": [lo_ok, hi_ok],
+                     "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid)))})
+        print(f"alpha={al:.2f} c={c:.4f} [{src}]  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  "
+              f"given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  n={len(ind)} rollouts/{len(np.unique(pid))} prompts")
+    out = {"backend": a.backend, "estimator": "1 - mean min(1, e^Lambda) over base rollouts; exact survive-everywhere indicator for q",
+           "approximation": (None if a.backend == "q" else "vfd: off-support overlap dropped, <= (1-m_t)^K per rejected step; K-candidate scores not yet available, indicator computed Q-style"),
+           "population": a.population, "split": a.split, "cache": os.path.abspath(a.cache_dir),
+           "head": os.path.abspath(a.head), "bootstrap": {"unit": "prompt", "draws": a.boot, "seed": a.seed},
+           "rows": rows}
+    json.dump(out, open(a.out, "w"), indent=1); print(f"[OK] -> {a.out}")
+
+
+if __name__ == "__main__":
+    main()

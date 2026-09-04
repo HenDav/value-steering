@@ -73,12 +73,29 @@ def main():
     ap.add_argument("--out", required=True)
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--population", choices=["pos", "neg", "all"], default="all",
+                    help="plan 3.2.3: keep only rollouts whose gen.jsonl `population` field matches; REFUSES "
+                         "if the field is absent, because a population number over an unlabelled population "
+                         "is the wrong number with the right name")
     args = ap.parse_args()
     dev = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     alphas = [float(a) for a in args.alphas.split(",")]
     shipped = json.load(open(args.head + ".meta.json"))["meta"]["calibration"]["thresholds"]
 
     mx, un = score_cache(args.cache_dir, args.head, args.split, dev, args.limit)
+    if args.population != "all":
+        ds_ = FeatureCacheDataset(args.cache_dir, split=args.split)
+        gen = {}
+        with open(os.path.join(args.cache_dir, "gen.jsonl")) as f:
+            for l in f:
+                g = json.loads(l); gen[g["index"]] = g.get("population")
+        pop = [gen.get(ds_.index[i]["index"]) for i in range(mx.size)]
+        if any(p_ is None for p_ in pop):
+            raise SystemExit(f"--population {args.population}: {sum(p_ is None for p_ in pop)} of {mx.size} rollouts carry no "
+                             "`population` field in gen.jsonl (the tagger writes it); refusing rather than computing over all")
+        keep = np.array([p_ == args.population for p_ in pop])
+        mx, un = mx[keep], un[keep]
+        print(f"[population] {args.population}: {int(keep.sum())} of {keep.size} rollouts kept", flush=True)
     print(f"[score] {mx.size} trajectories, {int((un==0).sum())} safe", flush=True)
 
     rep = {"cache_dir": args.cache_dir, "head": args.head, "split": args.split,

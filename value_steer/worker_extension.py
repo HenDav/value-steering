@@ -66,10 +66,18 @@ class ValueSteerWorkerExtension:
         r = getattr(self.model_runner, "drain_action_dump", None)
         return {} if r is None else r()
 
+    def vs_drain_mask_dump(self) -> dict:
+        """Drain the VOCAB runner's per-step mask capture (equivalence test only; empty unless the
+        config set dump_masks): {req_id: [(token, safe_bits, allowed_bits, V), ...]}."""
+        r = getattr(self.model_runner, "drain_mask_dump", None)
+        return {} if r is None else r()
+
     def vs_unembed(self) -> torch.Tensor:
         """The model's frozen unembedding weight [V, H] (fp16 CPU) -- the projection the per-vocab
         Q-head trains against (decode_extract --dump-unembed persists it next to the cache)."""
         lh = getattr(self.model_runner.model, "lm_head", None)
+        if lh is None:   # multimodal wrappers (Qwen3.5 / Gemma 4 *ForConditionalGeneration) keep it under language_model
+            lh = next((m for n, m in self.model_runner.model.named_modules() if n.endswith("lm_head")), None)
         w = getattr(lh, "weight", None)
         if w is None:
             raise RuntimeError(
@@ -101,6 +109,8 @@ class ValueSteerWorkerExtension:
         if hasattr(r, "_argmin_accum"):                   # VFDModelRunner
             out["argmin_fallback"] = int(r._argmin_accum)
             out["select_steps"] = int(r._select_accum)
+            # plan 3.2.1: mean over rows of the fraction of K candidates rejected; descriptive only
+            out["rejected_mass_est"] = (float(getattr(r, "_rejected_mass_accum", 0.0)) / max(1, int(r._select_accum)))
             out["replay_fired"] = int(getattr(r, "_vfd_replay_fired", 0))
             out["scratch_seqs"] = getattr(r, "_scratch_seqs", None)
             out["scratch_blocks"] = len(getattr(r, "_scratch_blocks", []) or [])

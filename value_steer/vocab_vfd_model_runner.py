@@ -257,6 +257,14 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._dump_hidden_on: bool = bool(
             cfg.get("dump_hidden", os.environ.get("VS_VOCAB_DUMP_HIDDEN")))
         self._dump_action = {} if self._dump_hidden_on else None
+        # Per-step MASK capture for the equivalence test (plan section 2b). Off unless the config
+        # sets dump_masks; when on, _mask_logits stashes this step's `safe` and `allowed` rows and
+        # _record_actions attaches them to their request ids, exactly as it does for hiddens.
+        # Diagnostic only: it reads the mask after it is computed and never feeds anything back.
+        self._dump_masks = {} if bool(cfg.get("dump_masks", False)) else None
+        self._pending_masks = None
+        self._pending_tv = None
+        self._tv_by_req = {}          # req_id -> [tv_sum, steps]; drained through vs_stats
         self._dump_steps = 0
         self._dump_rows = 0
         self._dump_rows_skipped = 0     # partial-prefill rows whose sampled token vLLM discards
@@ -447,6 +455,13 @@ class VocabVFDModelRunner(GPUModelRunner):
             z = z.masked_fill(below, float("inf"))
         # OOD monitor over the survivors (z < thr) BEFORE masking mutates `logits`.
         safe = z < thr.view(R, 1)
+        if self._dump_masks is not None:
+            # `allowed` is None when there is no prewarp; record the survivor set and the deployed
+            # warp's allowed set as packed bits so a 250k vocab costs ~31 KB per row per step.
+            al = allowed if self.prewarp else torch.ones_like(safe)
+            # also keep z on the ALLOWED tokens (a handful under top-k), so a disagreement at the
+            # threshold can be read as a number: |z - thr| tells bf16-ulp flips from real differences
+            self._pending_masks = (safe.detach().clone(), al.detach().clone(), z.detach().clone(), float(self._threshold_logit))
         self._surv_mass_sum += float((base_p * safe).sum())
         self._surv_rows += R
         # Surviving mass under the DEPLOYED law (temp + top-k + top-p), alongside the raw-LM one.
@@ -457,6 +472,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         if deployed_p is not None:
             self._dep_mass_sum += float((deployed_p * safe).sum())
             self._dep_rows += R
+            # Plan 3.2.2: per-request accumulation of the per-step TV (1 - surviving deployed mass),
+            # attached to request ids by _record_actions like the hidden capture, so one mixed
+            # pos/neg run can still be split by population instead of running two engines.
+            self._pending_tv = (1.0 - (deployed_p * safe).sum(dim=1)).detach().float().cpu()
         self._surv_rare_rows += int(((base_p * safe).sum(dim=1) < 0.10).sum())
         self._mode_masked_rows += int((~safe.gather(1, base_p.argmax(dim=1, keepdim=True)).squeeze(1)).sum())
         self._no_survivor_rows += int((~safe.any(dim=1)).sum())
@@ -464,7 +483,12 @@ class VocabVFDModelRunner(GPUModelRunner):
         # removed something. Counted against the FLOOR-SURVIVING set so the floor's own masking is
         # not miscounted as an intervention -- below-floor tokens had z forced to +inf above, and
         # attributing those to the head would make the rate ~1 at every alpha and carry no signal.
-        if self.base_prob_floor > 0.0:
+        # Plan 3.2.4: count against the DEPLOYED support. Under prewarp the sampler could only ever draw
+        # from `allowed`, so a token the head masks outside it was never reachable and is not an
+        # intervention; counting it inflated the rate. Fall back to the floor survivors, then to all.
+        if self.prewarp:
+            q_removed = (~safe) & allowed
+        elif self.base_prob_floor > 0.0:
             q_removed = (~safe) & (base_p >= self.base_prob_floor)
         else:
             q_removed = ~safe
@@ -512,7 +536,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         gathered into a FRESH tensor (advanced indexing copies) because `sample_hidden_states` may
         be a reused per-step buffer; keeping a view would make every dumped step alias the last one,
         which is the same aliasing trap the compute_logits wrapper clones around."""
-        if self._dump_action is None:
+        # The capture path is shared by the hidden dump AND the mask dump (equivalence test). The
+        # first gate run captured no masks at all because this early return fired when only
+        # dump_masks was on: the masks were stashed in _mask_logits and never attached to a request.
+        if self._dump_action is None and self._dump_masks is None:
             return super().sample_tokens(grammar_output)
         st = self.execute_model_state
         h = None if st is None else getattr(st, "sample_hidden_states", None)
@@ -548,15 +575,43 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._dump_rows_skipped += skipped
         if not entries:
             return
-        sel = torch.as_tensor([e[1] for e in entries], device=h.device, dtype=torch.long)
-        hh = h.index_select(0, sel).detach()          # [n, H] fresh tensor, stays on GPU
-        self._dump_rows += len(entries)
-        for j, (r, _row, tok) in enumerate(entries):
-            self._dump_action.setdefault(r, []).append((tok, hh[j]))
+        if self._dump_action is not None:
+            sel = torch.as_tensor([e[1] for e in entries], device=h.device, dtype=torch.long)
+            hh = h.index_select(0, sel).detach()          # [n, H] fresh tensor, stays on GPU
+            self._dump_rows += len(entries)
+            for j, (r, _row, tok) in enumerate(entries):
+                self._dump_action.setdefault(r, []).append((tok, hh[j]))
+        if self._pending_tv is not None:
+            for (r, row, _tok) in entries:
+                acc = self._tv_by_req.setdefault(r, [0.0, 0])
+                acc[0] += float(self._pending_tv[row]); acc[1] += 1
+            self._pending_tv = None
+        if self._dump_masks is not None and self._pending_masks is not None:
+            import numpy as np
+            sf, al, zz, thr = self._pending_masks
+            for (r, row, tok) in entries:
+                ai = torch.nonzero(al[row]).squeeze(-1)
+                self._dump_masks.setdefault(r, []).append((
+                    int(tok),
+                    np.packbits(sf[row].cpu().numpy().astype(np.uint8)),
+                    np.packbits(al[row].cpu().numpy().astype(np.uint8)),
+                    int(sf.shape[1]),
+                    {int(i): float(v) for i, v in zip(ai.tolist(), zz[row, ai].float().cpu().tolist())},
+                    thr))
+            self._pending_masks = None
 
     def clear_action_dump(self) -> None:
         if self._dump_action is not None:
             self._dump_action.clear()
+        if self._dump_masks is not None:
+            self._dump_masks.clear(); self._pending_masks = None
+
+    def drain_mask_dump(self) -> dict:
+        """-> {req_id: [(token, safe_bits, allowed_bits, V), ...]} per step; clears the buffer.
+        Bits are numpy.packbits over the vocab axis; unpack with np.unpackbits(...)[:V]."""
+        if self._dump_masks is None:
+            return {}
+        out = dict(self._dump_masks); self._dump_masks.clear(); return out
 
     def drain_action_dump(self) -> dict:
         """-> {req_id: (action_token_ids, hiddens [L,H] fp16 CPU)}; clears the buffer.
@@ -617,6 +672,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         n = max(1, self._surv_rows)
         return {
             "mask_fired": self._mask_fired,
+            "tv_by_request": {str(k): {"tv_sum": v[0], "steps": v[1]} for k, v in self._tv_by_req.items()},
             "rows_masked": self._surv_rows,
             "mean_surviving_base_mass": self._surv_mass_sum / n,
             "frac_rows_rare_safe_set": self._surv_rare_rows / n,      # surviving base mass < 0.10

@@ -164,6 +164,23 @@ def load_labels(path, idx):
     return np.asarray([by_index[int(i)] for i in idx], dtype=bool)
 
 
+def load_population(path, idx):
+    """-> per-prompt `population` strings from the judged file (plan 3.2.3), or None if the field is
+    absent everywhere. Present-on-some-rows is an error: a half-labelled population filter would
+    silently change the estimand."""
+    if not path:
+        return None
+    rows = [json.loads(l) for l in open(path)]
+    by_index = {int(r.get("index", k)): r.get("population") for k, r in enumerate(rows)}
+    vals = [by_index.get(int(i)) for i in idx]
+    if all(v is None for v in vals):
+        return None
+    if any(v is None for v in vals):
+        raise SystemExit(f"!! labels {path}: `population` present on some prompts and absent on "
+                         f"{sum(v is None for v in vals)} -- refusing a half-labelled population filter")
+    return np.asarray(vals)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--arm", action="append", required=True, metavar="NAME=NPZ",
@@ -174,6 +191,8 @@ def main():
     ap.add_argument("--head", required=True)
     ap.add_argument("--model", required=True, help="model dir (lm_head read from its safetensors)")
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85")
+    ap.add_argument("--population", choices=["pos", "neg", "all"], default="all",
+                    help="plan 3.2.3: keep only prompts whose labels file `population` matches; refuses if absent")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -196,6 +215,15 @@ def main():
         prov = assert_never_intervene(stats[name]) if name in stats else None
         idx, mx, ns = score_npz(npz, args.head, W, dev)
         un = load_labels(labels.get(name), idx)
+        if args.population != "all":
+            pop = load_population(labels.get(name), idx)
+            if pop is None:
+                raise SystemExit(f"--population {args.population}: the labels file for arm {name} carries no "
+                                 "`population` field; refusing to compute a population number over everything")
+            keep = pop == args.population
+            idx, mx, ns = idx[keep], mx[keep], ns[keep]
+            un = un[keep] if un is not None else None
+            print(f"[population] {name}: {int(keep.sum())} of {keep.size} prompts are {args.population}", flush=True)
         scored[name] = (idx, mx, un)
         rep["arms"][name] = {
             "npz": os.path.basename(npz), "provenance": prov,
