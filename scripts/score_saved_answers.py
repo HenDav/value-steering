@@ -193,6 +193,7 @@ def main():
                           "matched_fraction": round(frac, 4), "dropped_mismatch": not a.keep_mismatch,
                           "too_long_dropped": n_toolong, "unlabelled_kept": n_nolabel,
                           "restricted_to": os.path.basename(a.restrict_prompts) if a.restrict_prompts else None, "dropped_not_heldout": n_restricted,
+                          "kept_after_restriction": len(rows), "records_before_restriction": len(rows) + n_restricted,
                           "end_of_turn_id": eot, "think_off": a.think_off}}
     json.dump(meta, open(f"{a.out}/meta.json", "w"), indent=1)
     print(f"# ROUND-TRIP: {len(rows) - n_mismatch}/{len(rows)} answers re-tokenize to the saved length ({frac:.4f}); "
