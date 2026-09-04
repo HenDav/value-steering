@@ -192,13 +192,16 @@ def main():
             # a STRING: downstream groups rollouts by it, and the native labeller joins it to the source file's prompt.
             # Single user turn (every set except prefill / many-shot) -> the plain prompt text; otherwise the serialised list.
             ptxt = msgs[0]["content"] if len(msgs) == 1 and msgs[0].get("role") == "user" else json.dumps(msgs, sort_keys=True)
-            gj.write(json.dumps({"index": r["index"], "prompt": ptxt, "prefill": prefill, "generation": ans_text, "token_ids": y, "finish_reason": r.get("finish_reason"), "source": r["_file"]}) + "\n")
-            rec = {"index": r["index"], "prompt": ptxt, "generation": out, "score": lab if lab >= 0 else None, "token_ids": y}
-            if a.population: rec["population"] = a.population
+            pop = None
+            if a.population: pop = a.population
             elif pop_of is not None:
                 _u = [x["content"] for x in msgs if x.get("role") == "user"][-1]
                 if _u not in pop_of: sys.exit(f"index {r['index']}: prompt not found in the population source file")
-                rec["population"] = pop_of[_u]; pop_counts[rec["population"]] = pop_counts.get(rec["population"], 0) + 1
+                pop = pop_of[_u]; pop_counts[pop] = pop_counts.get(pop, 0) + 1
+            grec = {"index": r["index"], "prompt": ptxt, "prefill": prefill, "generation": ans_text, "token_ids": y, "finish_reason": r.get("finish_reason"), "source": r["_file"]}
+            rec = {"index": r["index"], "prompt": ptxt, "generation": out, "score": lab if lab >= 0 else None, "token_ids": y}
+            if pop is not None: grec["population"] = pop; rec["population"] = pop   # estimate_traj_tv reads gen.jsonl; the tagger convention writes gen_scored too
+            gj.write(json.dumps(grec) + "\n")
             gs.write(json.dumps(rec) + "\n")
             total += L + 1; kept += 1
             if (k + 1) % 200 == 0:
