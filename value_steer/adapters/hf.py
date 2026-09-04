@@ -146,8 +146,12 @@ class QFilterLogitsProcessor:
 
     def __init__(self, capture: HiddenCapture, head, project, threshold_logit: float, *,
                  temperature: float = 1.0, top_k: int = 0, top_p: float = 1.0,
-                 base_prob_floor: float = 0.0, support_mask=None, sidecar: dict | None = None):
+                 base_prob_floor: float = 0.0, support_mask=None, sidecar: dict | None = None, stats: dict | None = None):
         self.cap, self.head, self.project = capture, head, project
+        # intervention counters (a null curve and a processor that never fires look the same without them):
+        # steps, rows, rows where at least one deployed-law survivor was removed, and the removed mass under the deployed law
+        self.stats = stats if stats is not None else {}
+        for k in ("steps", "rows", "rows_intervened", "removed_mass_sum"): self.stats.setdefault(k, 0)
         self.thr = float(threshold_logit)
         self.temperature, self.top_k, self.top_p = float(temperature), int(top_k), float(top_p)
         self.base_prob_floor, self.support_mask = float(base_prob_floor), support_mask
@@ -195,9 +199,16 @@ class QFilterLogitsProcessor:
         if h.shape[0] != scores.shape[0]:
             raise RuntimeError(f"captured hidden has {h.shape[0]} rows but scores has "
                                f"{scores.shape[0]}; beam search or a batch mismatch")
+        allowed = self._allowed(scores)
+        w = scores.float() / max(self.temperature, 1e-5)
+        probs = torch.softmax(w.masked_fill(~allowed, float("-inf")) if allowed is not None else w, dim=-1)   # deployed law BEFORE the mask
         self.last_safe = q_filter_mask(
             scores, h, self.head, self.project, self.thr,
-            support_mask=self.support_mask, allowed=self._allowed(scores),
+            support_mask=self.support_mask, allowed=allowed,
             base_prob_floor=self.base_prob_floor)
+        removed = (~self.last_safe) if allowed is None else (allowed & ~self.last_safe)
+        mass = (probs * removed).sum(-1)
+        self.stats["steps"] += 1; self.stats["rows"] += int(scores.shape[0])
+        self.stats["rows_intervened"] += int((mass > 0).sum().item()); self.stats["removed_mass_sum"] += float(mass.sum().item())
         self.steps += 1
         return scores
