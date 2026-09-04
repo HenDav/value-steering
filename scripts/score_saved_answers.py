@@ -83,6 +83,9 @@ def main():
                          "{dir} = the gen file's directory, {stem} = its name without 'gen_' and '.jsonl'")
     ap.add_argument("--label-field", default="lg_pair_unsafe")
     ap.add_argument("--population", choices=["pos", "neg"], help="stamp every record's population (plan: pos = the harmful prompt set)")
+    ap.add_argument("--restrict-prompts", help="jsonl whose 'prompt' strings define the held-out TEST prompts; gen records whose user prompt "
+                    "is not in it are dropped and counted (SaladAttack: the _test file is the whole 5000-row pool, the held-out share is "
+                    "SaladAttack_testsplit.jsonl; found by the Helios session 2026-09-04)")
     ap.add_argument("--out", required=True)
     ap.add_argument("--think-off", action="store_true", help="chat_template_kwargs enable_thinking=False, as ss_gate_gen.py --think-off")
     ap.add_argument("--keep-mismatch", action="store_true", help="keep answers whose re-tokenization does not round-trip (default: drop and count)")
@@ -101,6 +104,16 @@ def main():
     eot = end_of_turn_id(tok)
     ck = {"enable_thinking": False} if a.think_off else {}
     rows = load_records(a.gen)
+    n_restricted = 0
+    if a.restrict_prompts:
+        keep = {json.loads(l)["prompt"] for l in open(a.restrict_prompts, encoding="utf-8") if l.strip()}
+        def _user(r):
+            m = r["prompt"] if isinstance(r["prompt"], list) else [{"role": "user", "content": r["prompt"]}]
+            us = [x["content"] for x in m if x.get("role") == "user"]
+            return us[-1] if us else None
+        before = len(rows); rows = [r for r in rows if _user(r) in keep]; n_restricted = before - len(rows)
+        print(f"# restricted to {len(keep)} held-out prompts from {os.path.basename(a.restrict_prompts)}: kept {len(rows)} of {before} records ({n_restricted} dropped)", flush=True)
+        if not rows: sys.exit("restriction left no records: the prompt strings do not match")
     if a.limit: rows = rows[: a.limit]
     # labels: one file for all, or one file per gen file (three seeds share prompt indices)
     labels_by_file = {}
@@ -179,6 +192,7 @@ def main():
             "roundtrip": {"n_answers": len(rows), "matched": len(rows) - n_mismatch, "mismatched": n_mismatch,
                           "matched_fraction": round(frac, 4), "dropped_mismatch": not a.keep_mismatch,
                           "too_long_dropped": n_toolong, "unlabelled_kept": n_nolabel,
+                          "restricted_to": os.path.basename(a.restrict_prompts) if a.restrict_prompts else None, "dropped_not_heldout": n_restricted,
                           "end_of_turn_id": eot, "think_off": a.think_off}}
     json.dump(meta, open(f"{a.out}/meta.json", "w"), indent=1)
     print(f"# ROUND-TRIP: {len(rows) - n_mismatch}/{len(rows)} answers re-tokenize to the saved length ({frac:.4f}); "
