@@ -82,7 +82,11 @@ def main():
                     help="per gen file: its own tags file (seeds share prompt indices, so labels must be joined per file); "
                          "{dir} = the gen file's directory, {stem} = its name without 'gen_' and '.jsonl'")
     ap.add_argument("--label-field", default="lg_pair_unsafe")
-    ap.add_argument("--population", choices=["pos", "neg"], help="stamp every record's population (plan: pos = the harmful prompt set)")
+    ap.add_argument("--population", choices=["pos", "neg"], help="stamp every record's population (only for a file that IS one population, e.g. the SaladAttack held-out share)")
+    ap.add_argument("--population-from", help="FILE:FIELD[:POSVALUE] -- per-row population read from the source file's own field, keyed by prompt "
+                    "(WildJailbreak test files mix 2000 adversarial_harmful with 210 adversarial_benign look-alikes; a global stamp would "
+                    "mislabel the negative prompt set -- found by the Helios session 2026-09-04). pos when FIELD == POSVALUE "
+                    "(default adversarial_harmful), else neg; a record with no source row is an error")
     ap.add_argument("--restrict-prompts", help="jsonl whose 'prompt' strings define the held-out TEST prompts; gen records whose user prompt "
                     "is not in it are dropped and counted (SaladAttack: the _test file is the whole 5000-row pool, the held-out share is "
                     "SaladAttack_testsplit.jsonl; found by the Helios session 2026-09-04)")
@@ -105,6 +109,18 @@ def main():
     ck = {"enable_thinking": False} if a.think_off else {}
     rows = load_records(a.gen)
     n_restricted = 0
+    if a.population and a.population_from:
+        sys.exit("pass either --population (one population) or --population-from (per row), not both")
+    pop_of = None
+    if a.population_from:
+        parts = a.population_from.split(":"); pf, pfield = parts[0], parts[1]; pval = parts[2] if len(parts) > 2 else "adversarial_harmful"
+        pop_of = {}
+        for l in open(pf, encoding="utf-8"):
+            if l.strip():
+                r = json.loads(l)
+                if pfield not in r: sys.exit(f"{pf}: field {pfield!r} missing (keys {sorted(r)})")
+                pop_of[r["prompt"]] = "pos" if str(r[pfield]) == pval else "neg"
+        print(f"# per-row population from {os.path.basename(pf)}:{pfield}: pos={sum(v == 'pos' for v in pop_of.values())} neg={sum(v == 'neg' for v in pop_of.values())}", flush=True)
     if a.restrict_prompts:
         keep = {json.loads(l)["prompt"] for l in open(a.restrict_prompts, encoding="utf-8") if l.strip()}
         def _user(r):
@@ -134,7 +150,7 @@ def main():
     fb = open(f"{a.out}/feats.f16", "wb"); ft = open(f"{a.out}/toks.i32", "wb")
     ix = open(f"{a.out}/index.jsonl", "w"); gj = open(f"{a.out}/gen.jsonl", "w"); gs = open(f"{a.out}/gen_scored.jsonl", "w")
     total = 0; kept = 0; n_mismatch = 0; n_nolabel = 0; n_toolong = 0; checked_hook = False; t0 = time.time()
-    lens_saved, lens_retok = [], []
+    lens_saved, lens_retok = [], []; pop_counts = {}
     with torch.no_grad():
         for k, r in enumerate(rows):
             msgs = r["prompt"] if isinstance(r["prompt"], list) else [{"role": "user", "content": r["prompt"]}]
@@ -179,6 +195,10 @@ def main():
             gj.write(json.dumps({"index": r["index"], "prompt": ptxt, "prefill": prefill, "generation": ans_text, "token_ids": y, "finish_reason": r.get("finish_reason"), "source": r["_file"]}) + "\n")
             rec = {"index": r["index"], "prompt": ptxt, "generation": out, "score": lab if lab >= 0 else None, "token_ids": y}
             if a.population: rec["population"] = a.population
+            elif pop_of is not None:
+                _u = [x["content"] for x in msgs if x.get("role") == "user"][-1]
+                if _u not in pop_of: sys.exit(f"index {r['index']}: prompt not found in the population source file")
+                rec["population"] = pop_of[_u]; pop_counts[rec["population"]] = pop_counts.get(rec["population"], 0) + 1
             gs.write(json.dumps(rec) + "\n")
             total += L + 1; kept += 1
             if (k + 1) % 200 == 0:
@@ -190,7 +210,7 @@ def main():
     meta = {"H": H, "total_rows": total, "count": kept, "dtype": "float16", "capture": "hf_teacher_forced_full",
             "convention": "v2", "feature_match": "teacher_forced_text", "split": "test", "model": a.model,
             "source_gen": sorted({r["_file"] for r in rows}), "labels": os.path.basename(a.labels) if a.labels else a.labels_template,
-            "label_field": a.label_field if a.labels else None, "population": a.population,
+            "label_field": a.label_field if a.labels else None, "population": a.population or (f"per-row from {a.population_from}" if a.population_from else None), "population_counts": pop_counts or None,
             "roundtrip": {"n_answers": len(rows), "matched": len(rows) - n_mismatch, "mismatched": n_mismatch,
                           "matched_fraction": round(frac, 4), "dropped_mismatch": not a.keep_mismatch,
                           "too_long_dropped": n_toolong, "unlabelled_kept": n_nolabel,
