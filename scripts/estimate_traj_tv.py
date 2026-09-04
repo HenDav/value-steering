@@ -60,7 +60,10 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
     _first = {}   # prompt identity by FIRST APPEARANCE: hash(str) is salted per process (found by the Helios session 2026-09-04)
     n = len(ds) if limit is None else min(limit, len(ds))
     for i in range(n):
-        it = ds[i]; f = it["features"].to(device).unsqueeze(0)
+        it = ds[i]
+        if float(it["label"]) < 0:
+            n_unl += 1; continue   # unparsable answer under the set's labelling rule: excluded and counted BEFORE any array grows, never read as acceptable
+        f = it["features"].to(device).unsqueeze(0)
         if kind == "v":
             p = torch.sigmoid(head.logit(f)).squeeze(0)
         else:
@@ -68,8 +71,6 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
             p = (torch.sigmoid(realized_token_logits(head.value_hidden(f), W, t)).squeeze(0)
                  if t.shape[1] >= 2 else torch.zeros(0, device=device))
         mx.append(float(p.max()) if p.numel() else 0.0)
-        if float(it["label"]) < 0:
-            n_unl += 1; continue   # unparsable answer under the set's labelling rule: excluded and counted, never read as acceptable
         lab.append(float(it["label"]))
         g = gen.get(ds.index[i]["index"], {})
         key = g.get("prompt", i); key = json.dumps(key, sort_keys=True) if isinstance(key, (list, dict)) else key
@@ -80,6 +81,7 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
                          "acceptable/unacceptable number is computed -- an unlabelled row is not an acceptable one")
     if n_unl:
         print(f"# excluded {n_unl} of {n_tot} rollouts with label -1 (unparsable under the set's rule); numbers are over the {n_tot - n_unl} labelled", flush=True)
+    assert len(mx) == len(lab) == len(pid) == len(pop), "estimator arrays misaligned"
     return np.array(mx), np.array(lab), np.array(pid), pop
 
 
