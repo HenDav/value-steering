@@ -57,6 +57,7 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
         for l in f:
             g = json.loads(l); gen[g["index"]] = g
     mx, lab, pid, pop = [], [], [], []
+    _first = {}   # prompt identity by FIRST APPEARANCE: hash(str) is salted per process (found by the Helios session 2026-09-04)
     n = len(ds) if limit is None else min(limit, len(ds))
     for i in range(n):
         it = ds[i]; f = it["features"].to(device).unsqueeze(0)
@@ -69,7 +70,8 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
         mx.append(float(p.max()) if p.numel() else 0.0)
         lab.append(float(it["label"]))
         g = gen.get(ds.index[i]["index"], {})
-        pid.append(hash(g.get("prompt", i))); pop.append(g.get("population"))
+        key = g.get("prompt", i); key = json.dumps(key, sort_keys=True) if isinstance(key, (list, dict)) else key
+        pid.append(_first.setdefault(key, len(_first))); pop.append(g.get("population"))
     return np.array(mx), np.array(lab), np.array(pid), pop
 
 

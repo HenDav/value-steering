@@ -51,7 +51,10 @@ class HiddenCapture:
     state the sampler draws from at this step (prefill leaves the last prompt position, decode
     leaves the single new one) -- the same row the vLLM runner passes to _mask_logits."""
 
-    def __init__(self, model, module=None):
+    def __init__(self, model, module=None, keep_all=False):
+        """keep_all=False: the LAST position's state (generation, one decision per call).
+        keep_all=True: the whole [B, T, H] sequence (teacher-forced scoring of saved answers)."""
+        self.keep_all = keep_all
         if module is None:
             self.path, module = find_final_norm(model)
         else:
@@ -61,7 +64,7 @@ class HiddenCapture:
 
     def _grab(self, _mod, _inp, out):
         h = out[0] if isinstance(out, tuple) else out
-        self.hidden = h[:, -1, :].detach() if h.dim() == 3 else h.detach()
+        self.hidden = h.detach() if (self.keep_all or h.dim() != 3) else h[:, -1, :].detach()
 
     def remove(self):
         self._h.remove()
@@ -82,7 +85,8 @@ class HiddenCapture:
             raise RuntimeError("nothing captured; the hook did not fire")
         with torch.no_grad():
             proj = model.get_output_embeddings()
-            recon = proj(self.hidden.to(next(proj.parameters()).dtype)).float()
+            last = self.hidden[:, -1, :] if self.hidden.dim() == 3 else self.hidden   # keep_all: compare the last position
+            recon = proj(last.to(next(proj.parameters()).dtype)).float()
         ref = logits.float()
         if recon.shape != ref.shape:
             raise RuntimeError(f"captured hidden projects to {tuple(recon.shape)} but the step's "
