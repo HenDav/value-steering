@@ -87,6 +87,12 @@ class HiddenCapture:
             proj = model.get_output_embeddings()
             last = self.hidden[:, -1, :] if self.hidden.dim() == 3 else self.hidden   # keep_all: compare the last position
             recon = proj(last.to(next(proj.parameters()).dtype)).float()
+            # Gemma applies final logit soft-capping AFTER the projection (logits = c * tanh(lm_head(h) / c));
+            # the captured state is still the lm_head input, so the reference is reproduced with the same cap.
+            cfg = getattr(model, "config", None); tcfg = getattr(cfg, "text_config", None) or cfg
+            softcap = getattr(tcfg, "final_logit_softcapping", None) or getattr(cfg, "final_logit_softcapping", None)
+            if softcap:
+                recon = torch.tanh(recon / float(softcap)) * float(softcap)
         ref = logits.float()
         if recon.shape != ref.shape:
             raise RuntimeError(f"captured hidden projects to {tuple(recon.shape)} but the step's "
