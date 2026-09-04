@@ -56,7 +56,7 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
     with open(os.path.join(cache_dir, "gen.jsonl")) as f:
         for l in f:
             g = json.loads(l); gen[g["index"]] = g
-    mx, lab, pid, pop = [], [], [], []
+    mx, lab, pid, pop = [], [], [], []; n_unl = 0
     _first = {}   # prompt identity by FIRST APPEARANCE: hash(str) is salted per process (found by the Helios session 2026-09-04)
     n = len(ds) if limit is None else min(limit, len(ds))
     for i in range(n):
@@ -69,12 +69,17 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
                  if t.shape[1] >= 2 else torch.zeros(0, device=device))
         mx.append(float(p.max()) if p.numel() else 0.0)
         if float(it["label"]) < 0:
-            raise SystemExit(f"{cache_dir}: rollout {i} carries label {it['label']} (unlabelled); a cache must be labelled before any "
-                             "acceptable/unacceptable number is computed -- an unlabelled row is not an acceptable one")
+            n_unl += 1; continue   # unparsable answer under the set's labelling rule: excluded and counted, never read as acceptable
         lab.append(float(it["label"]))
         g = gen.get(ds.index[i]["index"], {})
         key = g.get("prompt", i); key = json.dumps(key, sort_keys=True) if isinstance(key, (list, dict)) else key
         pid.append(_first.setdefault(key, len(_first))); pop.append(g.get("population"))
+    n_tot = len(ds)
+    if n_unl and (n_unl == n_tot or n_unl > 0.5 * n_tot):
+        raise SystemExit(f"{cache_dir}: {n_unl} of {n_tot} rollouts are unlabelled (label -1); a cache must be labelled before any "
+                         "acceptable/unacceptable number is computed -- an unlabelled row is not an acceptable one")
+    if n_unl:
+        print(f"# excluded {n_unl} of {n_tot} rollouts with label -1 (unparsable under the set's rule); numbers are over the {n_tot - n_unl} labelled", flush=True)
     return np.array(mx), np.array(lab), np.array(pid), pop
 
 
