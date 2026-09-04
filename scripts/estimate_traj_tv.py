@@ -68,6 +68,9 @@ def score_cache(cache_dir, head_path, kind, arch, split, device, limit=None):
             p = (torch.sigmoid(realized_token_logits(head.value_hidden(f), W, t)).squeeze(0)
                  if t.shape[1] >= 2 else torch.zeros(0, device=device))
         mx.append(float(p.max()) if p.numel() else 0.0)
+        if float(it["label"]) < 0:
+            raise SystemExit(f"{cache_dir}: rollout {i} carries label {it['label']} (unlabelled); a cache must be labelled before any "
+                             "acceptable/unacceptable number is computed -- an unlabelled row is not an acceptable one")
         lab.append(float(it["label"]))
         g = gen.get(ds.index[i]["index"], {})
         key = g.get("prompt", i); key = json.dumps(key, sort_keys=True) if isinstance(key, (list, dict)) else key
