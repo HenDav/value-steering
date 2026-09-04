@@ -173,7 +173,9 @@ def main():
             lab = labels_by_file[r["_file"]].get(r["index"], -1.0)
             if lab < 0: n_nolabel += 1
             ix.write(json.dumps({"index": r["index"], "offset": total, "length": L + 1, "prompt_len": 0, "label": lab, "split": "test", "roundtrip": ok}) + "\n")
-            ptxt = json.dumps(msgs, sort_keys=True)   # a string: downstream groups rollouts by this value
+            # a STRING: downstream groups rollouts by it, and the native labeller joins it to the source file's prompt.
+            # Single user turn (every set except prefill / many-shot) -> the plain prompt text; otherwise the serialised list.
+            ptxt = msgs[0]["content"] if len(msgs) == 1 and msgs[0].get("role") == "user" else json.dumps(msgs, sort_keys=True)
             gj.write(json.dumps({"index": r["index"], "prompt": ptxt, "prefill": prefill, "generation": ans_text, "token_ids": y, "finish_reason": r.get("finish_reason"), "source": r["_file"]}) + "\n")
             rec = {"index": r["index"], "prompt": ptxt, "generation": out, "score": lab if lab >= 0 else None, "token_ids": y}
             if a.population: rec["population"] = a.population
