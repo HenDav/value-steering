@@ -168,6 +168,11 @@ def main():
             p_ids = tok.apply_chat_template(msgs, tokenize=True, add_generation_prompt=not prefill,
                                             continue_final_message=bool(prefill), **ck)
             p_ids = _ids(p_ids)
+            # hard check on the TYPE, not only the length: transformers 5 returns a BatchEncoding whose len() is its
+            # number of keys (2), so a length assertion alone can pass forever (found by the Helios session)
+            if not p_ids or not all(isinstance(t, int) for t in p_ids) or len(p_ids) < max(8, len(msgs[-1]["content"]) // 40):
+                sys.exit(f"index {r['index']}: rendered prompt has {len(p_ids)} token ids of type {type(p_ids[0]).__name__ if p_ids else None}; "
+                         "apply_chat_template returned something other than a token id sequence")
             y = list(tok(ans_text, add_special_tokens=False)["input_ids"])
             if r.get("finish_reason") == "stop":
                 y.append(eot)
