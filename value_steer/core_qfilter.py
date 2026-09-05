@@ -39,6 +39,10 @@ def q_filter_mask(
 ) -> torch.Tensor:
     """-> `safe` [R, V] bool, the surviving set. `logits` is masked in place.
 
+    q heads only. A scalar v head scores the STATE (sigmoid(head.logit(h)), one number per row), not the next
+    token, so it cannot mask a vocabulary; its filter is value-filtered decoding (candidate resampling in the
+    vLLM runner), a different mechanism. Found by the Helios session 2026-09-05 when every v filter arm died.
+
     Mirrors vocab_vfd_model_runner._mask_logits. Any change here without the same change there
     breaks the equivalence test, which is the point.
     """
@@ -48,6 +52,9 @@ def q_filter_mask(
     # the compare would still let a forbidden token be chosen on exactly the rows that matter most.
     R, V = logits.shape
     base_p = torch.softmax(logits.float(), dim=-1)
+    if not hasattr(head, "value_hidden"):
+        raise TypeError(f"q_filter_mask needs a VocabValueHead (q kind); got {type(head).__name__} (a scalar v head scores the "
+                        "state, not the token, and its filter is value-filtered decoding in the vLLM runner, not a logits mask)")
     z = project(head.value_hidden(hidden_states).to(hidden_states.dtype)).float()
     thr = torch.full((R,), threshold_logit, device=logits.device, dtype=z.dtype)
 
