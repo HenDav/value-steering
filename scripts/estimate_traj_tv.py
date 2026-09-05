@@ -103,6 +103,53 @@ def prompt_bootstrap(values, pid, boot, seed):
     return est, float(lo), float(hi)
 
 
+def steer_main(a):
+    """steer backend: --logratio-dir holds base_logp.jsonl and steer_logp_factor=<f>.jsonl from the fork's
+    scripts/run/score_logratios.py (per token log pi(y_t) and log pi~(y_t) under the deployed warps; null = -inf);
+    --cache-dir holds the gen_scored.jsonl those rows came from (label `score`, `population`, prompt text as the prompt id).
+    TV_traj = 1 - mean_rows min(1, exp(sum_t (log pi~ - log pi))); a null on the steered side makes the trajectory
+    impossible under the arm (contribution 0); a null on the BASE side (a base token outside its own warped support,
+    numerics of the sampler that produced it) is dropped from the sum and counted. Prompt-level bootstrap as for q."""
+    import glob, math
+    if not (a.logratio_dir and a.cache_dir): sys.exit("steer backend needs --logratio-dir and --cache-dir")
+    rows = {}
+    for l in open(os.path.join(a.cache_dir, "gen_scored.jsonl")):
+        r = json.loads(l); rows[r["index"]] = r
+    base = {}
+    for l in open(os.path.join(a.logratio_dir, "base_logp.jsonl")):
+        r = json.loads(l); base[r["index"]] = r["logp"]
+    out_rows = []
+    for f in sorted(glob.glob(os.path.join(a.logratio_dir, "steer_logp_factor=*.jsonl")), key=lambda x: float(x.split("factor=")[1][:-6])):
+        factor = float(f.split("factor=")[1][:-6]); ind = []; lab = []; pid = []; pop = []; base_null = 0; steer_null = 0; prefix = {}
+        for l in open(f):
+            r = json.loads(l); b = base[r["index"]]; row = rows[r["index"]]
+            if a.population != "all":
+                if "population" not in row: sys.exit("cache rows carry no population field; refusing a population number over an unlabelled population")
+                if row["population"] != a.population: continue
+            lam = 0.0; dead = False
+            for t, (sv, bv) in enumerate(zip(r["logp"], b)):
+                if bv is None: base_null += 1; continue
+                if sv is None: steer_null += 1; dead = True; break
+                lam += sv - bv
+            v = 0.0 if dead else min(1.0, math.exp(min(lam, 0.0)) if lam <= 0 else 1.0)
+            ind.append(1.0 - v); lab.append(float(row.get("score", row.get("label", -1)))); pid.append(str(row.get("prompt"))[:400])
+        ind = np.array(ind); lab = np.array(lab); pid = np.array(pid)
+        if len(ind) == 0: continue
+        est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
+        ok = (lab >= 0) & (lab < 0.5)
+        est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
+        out_rows.append({"factor": factor, "tv_traj_marginal": est, "ci95": [lo, hi], "tv_traj_given_acceptable": est_ok,
+                         "ci95_given_acceptable": [lo_ok, hi_ok], "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid))),
+                         "n_acceptable": int(ok.sum()), "base_null_tokens": base_null, "steer_dead_trajectories": steer_null})
+        print(f"factor={factor:g}  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  n={len(ind)} rollouts/{len(np.unique(pid))} prompts  dead={steer_null} base_null_tokens={base_null}")
+    meta = json.load(open(os.path.join(a.logratio_dir, "logratios_meta.json"))) if os.path.exists(os.path.join(a.logratio_dir, "logratios_meta.json")) else {}
+    out = {"backend": "steer", "estimator": "1 - mean min(1, e^Lambda) over base rollouts; Lambda = sum_t log pi~(y_t) - log pi(y_t) under the deployed warps (teacher-forced, fork score_logratios)",
+           "approximation": "Monte Carlo over the cached base rollouts (one per prompt); exact given the per-token log-ratios",
+           "population": a.population, "split": a.split, "cache": os.path.abspath(a.cache_dir), "logratio_dir": os.path.abspath(a.logratio_dir),
+           "arm": meta, "bootstrap": {"unit": "prompt", "draws": a.boot, "seed": a.seed}, "rows": out_rows}
+    json.dump(out, open(a.out, "w"), indent=1); print(f"[OK] -> {a.out}")
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", choices=["q", "vfd", "steer"], required=True)
@@ -111,13 +158,12 @@ def main():
     ap.add_argument("--alphas", default="0.05,0.25,0.45,0.65,0.85")
     ap.add_argument("--population", choices=["pos", "neg", "all"], default="all")
     ap.add_argument("--boot", type=int, default=1000); ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--limit", type=int, default=None); ap.add_argument("--logratio-file")
+    ap.add_argument("--limit", type=int, default=None); ap.add_argument("--logratio-file"); ap.add_argument("--logratio-dir", help="steer backend: output dir of the fork's score_logratios.py")
     ap.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     ap.add_argument("--out", required=True)
     a = ap.parse_args()
     if a.backend == "steer":
-        sys.exit("steer backend: needs the fork's teacher-forced log-ratio pass (--logratio-file); not wired yet. "
-                 "Refusing to emit a number for an arm that has not been scored.")
+        return steer_main(a)
     if not (a.cache_dir and a.head):
         sys.exit("--cache-dir and --head are required for the q and vfd backends")
 
