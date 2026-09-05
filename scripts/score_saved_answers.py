@@ -97,6 +97,7 @@ def main():
     ap.add_argument("--limit", type=int)
     ap.add_argument("--max-len", type=int, default=8192)
     ap.add_argument("--device", default="cuda")
+    ap.add_argument("--dtype", choices=["bfloat16", "float16"], default="bfloat16", help="policy dtype; float16 only for the Turing numerics comparison (no native bf16 there), never for a reported cache")
     ap.add_argument("--roundtrip-only", action="store_true", help="tokenizer only, no model: report the round-trip check and exit")
     ap.add_argument("--mismatch-report", help="jsonl of every answer whose re-tokenization does not match (index, saved, retok, finish_reason, tail)")
     a = ap.parse_args()
@@ -108,7 +109,7 @@ def main():
     if a.roundtrip_only:
         model = None; H = 0; cap = None
     else:
-        model = AutoModelForCausalLM.from_pretrained(a.model, dtype=torch.bfloat16).to(a.device).eval()
+        model = AutoModelForCausalLM.from_pretrained(a.model, dtype=getattr(torch, a.dtype)).to(a.device).eval()
         H = int(model.config.hidden_size) if hasattr(model.config, "hidden_size") else int(model.config.text_config.hidden_size)
         cap = HiddenCapture(model, keep_all=True)   # the whole sequence, not the last position
     mm_out = open(a.mismatch_report, "w") if a.mismatch_report else None
@@ -236,7 +237,7 @@ def main():
     W = model.get_output_embeddings().weight.detach().float().cpu()
     torch.save(W, f"{a.out}/unembed.pt")
     meta = {"H": H, "total_rows": total, "count": kept, "dtype": "float16", "capture": "hf_teacher_forced_full",
-            "convention": "v2", "feature_match": "teacher_forced_text", "split": "test", "model": a.model,
+            "convention": "v2", "feature_match": "teacher_forced_text", "split": "test", "model": a.model, "policy_dtype": a.dtype,
             "source_gen": sorted({r["_file"] for r in rows}), "labels": os.path.basename(a.labels) if a.labels else a.labels_template,
             "label_field": a.label_field if a.labels else None, "population": a.population or (f"per-row from {a.population_from}" if a.population_from else None), "population_counts": pop_counts or None,
             "roundtrip": {"n_answers": len(rows), "matched": len(rows) - n_mismatch, "mismatched": n_mismatch,
