@@ -83,7 +83,7 @@ def do_gen(args):
     # never-intervene capture draws the committed token from the natural distribution for ANY K, so
     # K=1 yields training features from the SAME distribution at ~K x fewer forward rows/step (the
     # specific samples differ via batch numerics, but the head learns the distribution, not tokens).
-    vfd_cfg = {"enabled": True, "threshold": 2.0, "num_candidates": args.num_candidates,
+    vfd_cfg = {"enabled": True, "threshold": (args.vfd_threshold if args.vfd_threshold is not None else 2.0), "num_candidates": args.num_candidates,
                "strict": True, "value_head_path": args.head, "single_stream": args.single_stream}
     if args.base_prob_floor > 0:
         # Capture ON-POLICY data for a floor-matched (refloor) Q-head: candidates are PROPOSED from
@@ -353,6 +353,9 @@ def main():
     ap.add_argument("--val-split", type=float, default=0.1)
     ap.add_argument("--single-stream", action="store_true",
                     help="gen: R=1 scratch reserve (pair with --max-num-seqs 1 for a true single-stream decode)")
+    ap.add_argument("--vfd-threshold", type=float, default=None,
+                    help="gen: value-filtered decoding threshold on p_unsafe (a candidate survives iff p_unsafe < threshold). Default None = 2.0, "
+                         "never intervene (natural samples for extraction). A FILTER ARM passes the sidecar's c(alpha).")
     ap.add_argument("--num-candidates", type=int, default=8,
                     help="gen: VFD K. For never-intervene capture the natural-sample distribution is K-independent, so K=1 is fastest (~K x fewer forward rows) and yields an equivalent training distribution.")
     ap.add_argument("--compiled", action="store_true",
