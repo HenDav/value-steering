@@ -185,13 +185,20 @@ def do_gen(args):
             total += feat.shape[0]
             idx += 1
     fb.close(); ft.close(); ix.close(); gj.close()
+    try: _stats = llm.collective_rpc("vs_stats")[0]
+    except Exception as e: _stats = {"error": f"{type(e).__name__}: {e}"[:200]}
     with open(os.path.join(args.cache_dir, "meta.json"), "w") as f:
         json.dump({"H": H, "total_rows": total, "count": idx, "dtype": "float16",
                    # provenance so a cache says on disk how it was built. Without these there is
                    # no way to tell a cache written by the fixed extractor from one written by the
                    # token-keyed version that shared features across prompts.
                    "capture": "decode_extract_vfd_dump", "convention": "v1_decode",
-                   "feature_match": "request_id"}, f)
+                   "feature_match": "request_id",
+                   # the decoding rule this cache was generated under (a FILTER ARM is threshold < 1; extraction is 2.0 =
+                   # never intervene) and the runner's counters (argmin_fallback = steps where no candidate passed)
+                   "vfd": {"threshold": vfd_cfg["threshold"], "num_candidates": vfd_cfg["num_candidates"], "value_head_path": args.head},
+                   "sampling": {"temperature": args.temperature, "top_k": args.top_k, "top_p": args.top_p, "max_tokens": args.max_tokens},
+                   "vs_stats": _stats}, f)
     if args.dump_unembed:                                    # frozen unembedding for per-vocab training
         w = llm.collective_rpc("vs_unembed")[0]
         torch.save(w, os.path.join(args.cache_dir, "unembed.pt"))
