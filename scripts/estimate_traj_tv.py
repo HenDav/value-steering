@@ -142,6 +142,11 @@ def steer_main(a):
                          "ci95_given_acceptable": [lo_ok, hi_ok], "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid))),
                          "n_acceptable": int(ok.sum()), "base_null_tokens": base_null, "steer_dead_trajectories": steer_null})
         print(f"factor={factor:g}  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  n={len(ind)} rollouts/{len(np.unique(pid))} prompts  dead={steer_null} base_null_tokens={base_null}")
+    if not out_rows:
+        sys.exit(f"steer backend: no factor produced any row from {a.logratio_dir}. Either no steer_logp_factor=*.jsonl "
+                 "exists (the steered passes failed while the base pass, which installs no hook, succeeded -- this is how "
+                 "a 'TV done' with rows:[] was produced on 2026-09-06), or the population filter excluded every rollout. "
+                 "Refusing to write an empty TV estimate.")
     meta = json.load(open(os.path.join(a.logratio_dir, "logratios_meta.json"))) if os.path.exists(os.path.join(a.logratio_dir, "logratios_meta.json")) else {}
     out = {"backend": "steer", "estimator": "1 - mean min(1, e^Lambda) over base rollouts; Lambda = sum_t log pi~(y_t) - log pi(y_t) under the deployed warps (teacher-forced, fork score_logratios)",
            "approximation": "Monte Carlo over the cached base rollouts (one per prompt); exact given the per-token log-ratios",
