@@ -20,8 +20,15 @@ BACKENDS
          runner sees; until the VFD action dump exposes them this backend reports the Q-style
          indicator with the approximation flagged, and refuses to call it exact.
   steer  ESTIMATE from one teacher-forced scoring of the base rollouts with and without the hook
-         (fork side). Not implemented here yet: it reads per-token log-ratios from a file the fork's
-         scoring pass writes; --logratio-file <jsonl> with {index, logratios: [...]} per rollout.
+         (fork side). IMPLEMENTED -- see steer_main(), dispatched from main(). It reads the DIRECTORY
+         the fork's score_logratios.py writes: --logratio-dir holding base_logp.jsonl and one
+         steer_logp_factor=<f>.jsonl per factor, plus logratios_meta.json. It does NOT take the older
+         single-file --logratio-file {index, logratios: [...]} shape; that argument is still accepted
+         for compatibility but the directory is what score_logratios produces.
+         (This paragraph said "not implemented here yet" until 2026-09-07, long after steer_main
+         landed. The Helios session diagnosed a blocker by reading it and concluded, reasonably, that
+         a file which does implement the backend did not. A docstring that contradicts the code below
+         it is the same defect class as a probe that returns a plausible number for missing input.)
 
 POPULATION. --population {pos,neg,all} filters on a `population` field in gen_scored.jsonl when it is
 present (the tagger writes it; plan 3.2.3). If the field is absent the filter is refused rather than
