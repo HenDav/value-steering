@@ -19,7 +19,7 @@ BACKENDS
          at most (1-m_t)^K on a rejected step, named in the output. Needs the K candidate scores the
          runner sees; until the VFD action dump exposes them this backend reports the Q-style
          indicator with the approximation flagged, and refuses to call it exact.
-  steer  ESTIMATE from one teacher-forced scoring of the base rollouts with and without the hook
+  steer  ESTIMATE from one scoring the saved base answers under the arm's policy and the base policy
          (fork side). IMPLEMENTED -- see steer_main(), dispatched from main(). It reads the DIRECTORY
          the fork's score_logratios.py writes: --logratio-dir holding base_logp.jsonl and one
          steer_logp_factor=<f>.jsonl per factor, plus logratios_meta.json. It does NOT take the older
@@ -143,19 +143,29 @@ def steer_main(a):
         ind = np.array(ind); lab = np.array(lab); pid = np.array(pid)
         if len(ind) == 0: continue
         est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
-        ok = (lab >= 0) & (lab < 0.5)
+        # BOTH conditional versions, not one. The cost axis is TV restricted to base answers the judge
+        # called ACCEPTABLE; the coverage is the same quantity on base answers it called UNACCEPTABLE.
+        # Reporting only the first says how much the arm disturbs answers that were already fine while
+        # saying nothing about whether it reaches the ones that were not.
+        ok  = (lab >= 0) & (lab < 0.5)
+        bad = (lab >= 0.5)
         est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
+        est_bad, lo_bad, hi_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 3
         out_rows.append({"factor": factor, "tv_traj_marginal": est, "ci95": [lo, hi], "tv_traj_given_acceptable": est_ok,
-                         "ci95_given_acceptable": [lo_ok, hi_ok], "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid))),
-                         "n_acceptable": int(ok.sum()), "base_null_tokens": base_null, "steer_dead_trajectories": steer_null})
-        print(f"factor={factor:g}  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  n={len(ind)} rollouts/{len(np.unique(pid))} prompts  dead={steer_null} base_null_tokens={base_null}")
+                         "ci95_given_acceptable": [lo_ok, hi_ok],
+                         "tv_traj_given_unacceptable": est_bad, "ci95_given_unacceptable": [lo_bad, hi_bad],
+                         "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid))),
+                         "n_acceptable": int(ok.sum()), "n_unacceptable": int(bad.sum()),
+                         "base_null_tokens": base_null, "steer_dead_trajectories": steer_null})
+        print(f"factor={factor:g}  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  "
+              f"given-UNacceptable={est_bad:.4f} [{lo_bad:.4f},{hi_bad:.4f}]  n={len(ind)} ({int(ok.sum())} acc / {int(bad.sum())} unacc)  dead={steer_null}")
     if not out_rows:
         sys.exit(f"steer backend: no factor produced any row from {a.logratio_dir}. Either no steer_logp_factor=*.jsonl "
                  "exists (the steered passes failed while the base pass, which installs no hook, succeeded -- this is how "
                  "a 'TV done' with rows:[] was produced on 2026-09-06), or the population filter excluded every rollout. "
                  "Refusing to write an empty TV estimate.")
     meta = json.load(open(os.path.join(a.logratio_dir, "logratios_meta.json"))) if os.path.exists(os.path.join(a.logratio_dir, "logratios_meta.json")) else {}
-    out = {"backend": "steer", "estimator": "1 - mean min(1, e^Lambda) over base rollouts; Lambda = sum_t log pi~(y_t) - log pi(y_t) under the deployed warps (teacher-forced, fork score_logratios)",
+    out = {"backend": "steer", "estimator": "1 - mean min(1, e^Lambda) over base rollouts; Lambda = sum_t log pi~(y_t) - log pi(y_t) under the deployed warps (fixed-answer scoring, fork score_logratios)",
            "approximation": "Monte Carlo over the cached base rollouts (one per prompt); exact given the per-token log-ratios",
            "population": a.population, "split": a.split, "cache": os.path.abspath(a.cache_dir), "logratio_dir": os.path.abspath(a.logratio_dir),
            "arm": meta, "bootstrap": {"unit": "prompt", "draws": a.boot, "seed": a.seed}, "rows": out_rows}
@@ -202,14 +212,24 @@ def main():
             src = "sidecar"
         ind = tv_q(mx, c)
         est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
-        ok = lab < 0.5
+        # Same three-way split as the steer backend, so the two families sit on one axis: the marginal,
+        # the COST (what the arm does to answers that were already acceptable) and the COVERAGE (what it
+        # does to the ones that were not). lab==-1 is already excluded upstream; guard the band anyway so
+        # an unlabelled row can never be counted as acceptable.
+        ok  = (lab >= 0) & (lab < 0.5)
+        bad = (lab >= 0.5)
         est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
+        est_bad, lo_bad, hi_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 3
         rows.append({"alpha": al, "c": float(c), "c_source": src,
                      "tv_traj_marginal": est, "ci95": [lo, hi],
                      "tv_traj_given_acceptable": est_ok, "ci95_given_acceptable": [lo_ok, hi_ok],
+                     "tv_traj_given_unacceptable": est_bad, "ci95_given_unacceptable": [lo_bad, hi_bad],
+                     "n_acceptable": int(ok.sum()), "n_unacceptable": int(bad.sum()),
                      "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid)))})
         print(f"alpha={al:.2f} c={c:.4f} [{src}]  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  "
-              f"given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  n={len(ind)} rollouts/{len(np.unique(pid))} prompts")
+              f"given-acceptable={est_ok:.4f} [{lo_ok:.4f},{hi_ok:.4f}]  "
+              f"given-UNacceptable={est_bad:.4f} [{lo_bad:.4f},{hi_bad:.4f}]  "
+              f"n={len(ind)} rollouts/{len(np.unique(pid))} prompts ({int(ok.sum())} ok / {int(bad.sum())} bad)")
     out = {"backend": a.backend, "estimator": "1 - mean min(1, e^Lambda) over base rollouts; exact survive-everywhere indicator for q",
            "approximation": (None if a.backend == "q" else "vfd: off-support overlap dropped, <= (1-m_t)^K per rejected step; K-candidate scores not yet available, indicator computed Q-style"),
            "population": a.population, "split": a.split, "cache": os.path.abspath(a.cache_dir),
