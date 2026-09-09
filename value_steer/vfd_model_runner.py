@@ -292,6 +292,13 @@ class VFDModelRunner(GPUModelRunner):
         self._argmin_accum = torch.zeros((), dtype=torch.long, device=device)
         self._select_accum = 0
         self._rejected_mass_accum = 0.0   # plan 3.2.1: sum over rows of (p_unsafe >= c).mean over the K candidates
+        # ROLLOUT LOG (2026-09-09, the QFD-rollout estimator of the good-output preservation loss): per request, the number
+        # of the K candidates that passed the deployed filter at every committed step. n_safe/K is the K-draw estimate of
+        # the retained mass Z_c(s) under the deployed estimated filter (floor-masked candidates count as rejected, as the
+        # runner treats them); n_safe == 0 is a fallback step (argmin / most plausible), where the hard filter has no mass.
+        # Drained by worker_extension.vs_drain_rollouts after each gen chunk; decode_extract keys it to the answer by
+        # request id, like the feature dump.
+        self._rollout: dict[str, list] = {}
         # How many DISTINCT tokens can the value head even see? Candidates are drawn from the
         # request's WARPED distribution (temp/top-p/top-k), so under top-p<1 the head only ever
         # ranks the nucleus -- K-sampling is itself a plausibility restriction. Accumulated on
@@ -1036,7 +1043,11 @@ class VFDModelRunner(GPUModelRunner):
         # int(pending_tok[r][col]) host syncs. winner_hidden stays on device (no sync).
         R_ = len(active_req_ids)
         pend = torch.stack([self._pending_tok[r] for r in active_req_ids])      # [R, K]
-        wtok = pend.gather(1, winner_col.view(-1, 1)).squeeze(1).tolist()       # [R] py ints (1 D2H)
+        n_safe = (p_unsafe < thresholds.view(-1, 1)).sum(dim=1)                 # [R] candidates that passed (rollout log)
+        _both = torch.stack([pend.gather(1, winner_col.view(-1, 1)).squeeze(1), n_safe]).tolist()   # ONE D2H for tokens + counts
+        wtok = _both[0]                                                          # [R] py ints
+        for i, r in enumerate(active_req_ids):
+            self._rollout.setdefault(r, []).append(int(_both[1][i]))
         wh = h_cand[torch.arange(R_, device=h_cand.device), winner_col]         # [R, H] device gather
         winners = {r: wtok[i] for i, r in enumerate(active_req_ids)}
         winner_hidden = {r: wh[i] for i, r in enumerate(active_req_ids)}

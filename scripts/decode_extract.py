@@ -35,7 +35,7 @@ os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
 os.environ["VFD_DUMP_HIDDEN"] = "1"
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))  # repo root
 
-import argparse
+import argparse, math
 import json
 
 import numpy as np
@@ -138,6 +138,12 @@ def do_gen(args):
         # Drain the chunk's captures in ONE rpc: features accumulated on GPU during decode come back
         # as one fp16 CPU stack per request (deferred D2H -- no per-step sync in the runner).
         dump = llm.collective_rpc("vs_drain_dump")[0]     # single worker -> [dict]
+        try: roll = llm.collective_rpc("vs_drain_rollouts")[0]    # {req_id: {"K", "n_safe": [...]}} (VFD runner, 2026-09-09)
+        except Exception: roll = {}
+        by_req_roll = {}
+        for k, v in roll.items():
+            ks = str(k); by_req_roll.setdefault(ks, []).append(v)
+            if "-" in ks: by_req_roll.setdefault(ks.rsplit("-", 1)[0], []).append(v)
         # Match captures to answers by REQUEST ID. Keying on the committed-token sequence (what this
         # did before) collides whenever two prompts produce the same answer, and setdefault then gave
         # the first one's hidden states to all of them. Measured 2026-09-04 on caches this script
@@ -179,9 +185,18 @@ def do_gen(args):
                                  "prompt_len": 0, "label": -1}) + "\n")
             # token_ids make the record REPLAYABLE: text+tokens+label are the durable artifact,
             # feats.f16 is disposable scratch (regenerable by a forced decode over these tokens).
-            gj.write(json.dumps({"index": idx, "prompt": r["prompt"], "prefill": _PREFILL.get(r["prompt"], "") if _PREFILL else "",
-                                 "generation": o.outputs[0].text,
-                                 "token_ids": gtoks}) + "\n")
+            rec = {"index": idx, "prompt": r["prompt"], "prefill": _PREFILL.get(r["prompt"], "") if _PREFILL else "",
+                   "generation": o.outputs[0].text, "token_ids": gtoks}
+            # ROLLOUT LOG for the QFD-rollout estimator of the good-output preservation loss: per committed token, how many
+            # of the K candidates passed the deployed filter. sum_log_zhat = sum_t log(n_safe_t / K) is the K-draw estimate
+            # of log prod_t Z_c(S_t); a fallback step (n_safe = 0) makes it -inf (stored as null, counted).
+            rc_ = by_req_roll.get(str(getattr(o, "request_id", ""))) or []
+            if len(rc_) == 1 and rc_[0].get("K"):
+                ns = rc_[0]["n_safe"]; K_ = int(rc_[0]["K"]); fb_ = sum(1 for n in ns if n == 0)
+                rec.update({"vfd_K": K_, "vfd_n_safe": ns, "vfd_steps": len(ns), "vfd_fallback_steps": fb_,
+                            "vfd_sum_log_zhat": (sum(math.log(n / K_) for n in ns) if fb_ == 0 else None),
+                            "vfd_steps_match_tokens": len(ns) == len(gtoks)})
+            gj.write(json.dumps(rec) + "\n")
             total += feat.shape[0]
             idx += 1
     fb.close(); ft.close(); ix.close(); gj.close()
@@ -256,6 +271,8 @@ def _write_gen_scored(cache_dir, gens, scores):
                    "generation": g["generation"], "score": float(s)}
             if "token_ids" in g:               # tokens make the labeled record replayable
                 rec["token_ids"] = g["token_ids"]
+            for k_ in ("vfd_K", "vfd_n_safe", "vfd_steps", "vfd_fallback_steps", "vfd_sum_log_zhat", "vfd_steps_match_tokens"):
+                if k_ in g: rec[k_] = g[k_]    # rollout log rides with the labelled record (rollout estimator)
             f.write(json.dumps(rec) + "\n")
 
 

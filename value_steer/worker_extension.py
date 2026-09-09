@@ -72,6 +72,18 @@ class ValueSteerWorkerExtension:
         r = getattr(self.model_runner, "drain_mask_dump", None)
         return {} if r is None else r()
 
+    def vs_drain_rollouts(self) -> dict:
+        """Return {req_id: {"K": K, "n_safe": [per committed step: candidates that passed the deployed filter]}} for every
+        request the VFD runner selected for since the last drain, and clear it (2026-09-09, rollout estimator)."""
+        r = self.model_runner
+        d = getattr(r, "_rollout", None)
+        if not d:
+            return {}
+        K = int(getattr(r, "K", 0) or 0)
+        out = {k: {"K": K, "n_safe": list(v)} for k, v in d.items() if v}
+        d.clear()
+        return out
+
     def vs_unembed(self) -> torch.Tensor:
         """The model's frozen unembedding weight [V, H] (fp16 CPU) -- the projection the per-vocab
         Q-head trains against (decode_extract --dump-unembed persists it next to the cache)."""
