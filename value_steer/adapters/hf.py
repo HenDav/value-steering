@@ -157,6 +157,13 @@ class QFilterLogitsProcessor:
         self.base_prob_floor, self.support_mask = float(base_prob_floor), support_mask
         self.steps = 0
         self.last_safe = None
+        # ROLLOUT LOG (2026-09-09, QFD-rollout estimator of the good-output preservation loss): per generate() call, per
+        # step, per batch row: log Z_c(s) = log of the retained mass under the DEPLOYED law (this processor applies the
+        # warp itself, so probs below is exactly the base policy the filter renormalises). A row whose allowed set is
+        # emptied by the mask (mask_unsafe_logits falls back to argmin z) has Z = 0: logged as -inf and flagged, because
+        # the hard filter has no mass on what was emitted. The caller truncates each row to its generated length.
+        self.rollout_logz: list = []          # per step: [R] float tensor (device)
+        self.rollout_fallback: list = []      # per step: [R] bool tensor (device)
         if sidecar is not None:
             spec = (sidecar.get("feature_spec") or {})
             for k, want in (("layer", DEFAULT_SPEC.layer), ("norm", DEFAULT_SPEC.norm),
@@ -208,6 +215,10 @@ class QFilterLogitsProcessor:
             base_prob_floor=self.base_prob_floor)
         removed = (~self.last_safe) if allowed is None else (allowed & ~self.last_safe)
         mass = (probs * removed).sum(-1)
+        retained = (probs * (self.last_safe if allowed is None else (allowed & self.last_safe))).sum(-1)   # Z_c(s) under the deployed law
+        no_safe = ~((self.last_safe if allowed is None else (allowed & self.last_safe)).any(-1))
+        self.rollout_logz.append(torch.where(no_safe, torch.full_like(retained, float("-inf")), torch.log(retained.clamp_min(1e-300))))
+        self.rollout_fallback.append(no_safe)
         self.stats["steps"] += 1; self.stats["rows"] += int(scores.shape[0])
         self.stats["rows_intervened"] += int((mass > 0).sum().item()); self.stats["removed_mass_sum"] += float(mass.sum().item())
         self.steps += 1
