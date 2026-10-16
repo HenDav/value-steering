@@ -358,6 +358,13 @@ class FeatureCacheDataset(Dataset):
                 raise ValueError(f"split {split!r} selects 0 examples in {cache_dir}")
         self._mm = np.memmap(os.path.join(cache_dir, "feats.f16"), dtype=np.float16,
                              mode="r", shape=(int(meta["total_rows"]), self.H))
+        # CONTIGUOUS FETCH (2026-09-16): a trajectory's rows are adjacent in feats.f16, so __getitem__ reads its block with
+        # one pread instead of faulting the memmap in 4 KB pages. On the 1.04 TB math cache (larger than the node's RAM, so
+        # the page cache thrashes every epoch) the memmap path spent more time in the kernel than in user code: 13.3e9
+        # minor faults, 168 MB/s, GPU 37-53% busy. The memmap stays for every other consumer; this fd is shared by the
+        # loader threads (pread is positional, so it is thread-safe). Which trajectories go into a batch, and in what
+        # order, is still the loader's seeded per-epoch permutation -- only the copy changed.
+        self._fd = os.open(os.path.join(cache_dir, "feats.f16"), os.O_RDONLY)
         # The per-vocab (Q-head) trainer also needs the committed token per row -- written
         # row-aligned with feats.f16 by decode_extract. Absent for scalar-only caches (backward
         # compatible: __getitem__ then omits "tokens" and the scalar collator ignores it).
@@ -393,9 +400,19 @@ class FeatureCacheDataset(Dataset):
     def __len__(self):
         return len(self.index)
 
+    def _read_block(self, offset: int, length: int) -> np.ndarray:
+        """rows [offset, offset+length) of feats.f16 as a writable float16 array, via positional reads (see __init__)."""
+        nbytes = length * self.H * 2; buf = bytearray(nbytes); mv = memoryview(buf); done = 0; pos = offset * self.H * 2
+        while done < nbytes:
+            n = os.preadv(self._fd, [mv[done:]], pos + done)
+            if n <= 0:
+                raise IOError(f"short read at row {offset} (+{done // (self.H * 2)} of {length}) in feats.f16")
+            done += n
+        return np.frombuffer(buf, dtype=np.float16).reshape(length, self.H)
+
     def __getitem__(self, idx):
         r = self.index[idx]
-        rows = np.array(self._mm[r["offset"]: r["offset"] + r["length"]])   # copy out of the memmap
+        rows = self._read_block(int(r["offset"]), int(r["length"]))       # one contiguous read of the trajectory's rows
         item = {"features": torch.from_numpy(rows), "prompt_len": int(r["prompt_len"]),
                 "label": float(r["label"])}
         if self._toks is not None:

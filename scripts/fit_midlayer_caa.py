@@ -1,13 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """
 Fit MID-LAYER CAA steering vectors: paired difference-in-means of the residual stream at chosen
-decoder layers, from the collection rollouts' token sequences (teacher-forced re-run).
+decoder layers, from the collection rollouts' token sequences (fixed-answer re-run).
 
 Why this exists (RESULTS/b1b2_matched.md section 5): the shipped steering directions live at the
 post-final-norm site, where injection collapses to a static logit bias. CAA (arXiv:2312.06681)
 extracts and injects at a MIDDLE layer (13/32 on Llama-2-7B) and the vector is only meaningful at
 the layer it was fitted at. The feature cache stores post-final-norm h only, so the mid-layer
-stream must be recomputed -- teacher-forced, from the cache's own replayable record
+stream must be recomputed -- scored on the fixed answers, from the cache's own replayable record
 (gen.jsonl: prompt text + committed token_ids; index.jsonl: label + split).
 
 PAIRING. CAA pairs positive/negative continuations of the SAME prompt. Here: only prompts with at

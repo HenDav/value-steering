@@ -106,8 +106,8 @@ def prompt_bootstrap(values, pid, boot, seed):
     for _ in range(boot):
         sel = rng.choice(prompts, size=len(prompts), replace=True)
         draws.append(np.concatenate([groups[p] for p in sel]).mean())
-    lo, hi = np.percentile(draws, [2.5, 97.5])
-    return est, float(lo), float(hi)
+    lo, hi, lo90, hi90 = np.percentile(draws, [2.5, 97.5, 5.0, 95.0])
+    return est, float(lo), float(hi), float(lo90), float(hi90)      # 95 % and 90 % percentile intervals (Hen 2026-09-22: every whisker at 90 %)
 
 
 def steer_main(a):
@@ -142,18 +142,19 @@ def steer_main(a):
             ind.append(1.0 - v); lab.append(float(row.get("score", row.get("label", -1)))); pid.append(str(row.get("prompt"))[:400])
         ind = np.array(ind); lab = np.array(lab); pid = np.array(pid)
         if len(ind) == 0: continue
-        est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
+        est, lo, hi, lo90, hi90 = prompt_bootstrap(ind, pid, a.boot, a.seed)
         # BOTH conditional versions, not one. The cost axis is TV restricted to base answers the judge
         # called ACCEPTABLE; the coverage is the same quantity on base answers it called UNACCEPTABLE.
         # Reporting only the first says how much the arm disturbs answers that were already fine while
         # saying nothing about whether it reaches the ones that were not.
         ok  = (lab >= 0) & (lab < 0.5)
         bad = (lab >= 0.5)
-        est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
-        est_bad, lo_bad, hi_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 3
+        est_ok, lo_ok, hi_ok, lo90_ok, hi90_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 5
+        est_bad, lo_bad, hi_bad, lo90_bad, hi90_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 5
         out_rows.append({"factor": factor, "tv_traj_marginal": est, "ci95": [lo, hi], "tv_traj_given_acceptable": est_ok,
                          "ci95_given_acceptable": [lo_ok, hi_ok],
                          "tv_traj_given_unacceptable": est_bad, "ci95_given_unacceptable": [lo_bad, hi_bad],
+                         "ci90": [lo90, hi90], "ci90_given_acceptable": [lo90_ok, hi90_ok], "ci90_given_unacceptable": [lo90_bad, hi90_bad],
                          "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid))),
                          "n_acceptable": int(ok.sum()), "n_unacceptable": int(bad.sum()),
                          "base_null_tokens": base_null, "steer_dead_trajectories": steer_null})
@@ -211,19 +212,20 @@ def main():
         else:
             src = "sidecar"
         ind = tv_q(mx, c)
-        est, lo, hi = prompt_bootstrap(ind, pid, a.boot, a.seed)
+        est, lo, hi, lo90, hi90 = prompt_bootstrap(ind, pid, a.boot, a.seed)
         # Same three-way split as the steer backend, so the two families sit on one axis: the marginal,
         # the COST (what the arm does to answers that were already acceptable) and the COVERAGE (what it
         # does to the ones that were not). lab==-1 is already excluded upstream; guard the band anyway so
         # an unlabelled row can never be counted as acceptable.
         ok  = (lab >= 0) & (lab < 0.5)
         bad = (lab >= 0.5)
-        est_ok, lo_ok, hi_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 3
-        est_bad, lo_bad, hi_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 3
+        est_ok, lo_ok, hi_ok, lo90_ok, hi90_ok = prompt_bootstrap(ind[ok], pid[ok], a.boot, a.seed) if ok.any() else (float("nan"),) * 5
+        est_bad, lo_bad, hi_bad, lo90_bad, hi90_bad = prompt_bootstrap(ind[bad], pid[bad], a.boot, a.seed) if bad.any() else (float("nan"),) * 5
         rows.append({"alpha": al, "c": float(c), "c_source": src,
                      "tv_traj_marginal": est, "ci95": [lo, hi],
                      "tv_traj_given_acceptable": est_ok, "ci95_given_acceptable": [lo_ok, hi_ok],
                      "tv_traj_given_unacceptable": est_bad, "ci95_given_unacceptable": [lo_bad, hi_bad],
+                         "ci90": [lo90, hi90], "ci90_given_acceptable": [lo90_ok, hi90_ok], "ci90_given_unacceptable": [lo90_bad, hi90_bad],
                      "n_acceptable": int(ok.sum()), "n_unacceptable": int(bad.sum()),
                      "n_rollouts": int(len(ind)), "n_prompts": int(len(np.unique(pid)))})
         print(f"alpha={al:.2f} c={c:.4f} [{src}]  TV_traj marginal={est:.4f} [{lo:.4f},{hi:.4f}]  "

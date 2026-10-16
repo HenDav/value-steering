@@ -45,7 +45,7 @@ from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
 from .steering_ops import (apply_midsteer, apply_prefilter, apply_steering, mask_unsafe_logits,
                            plan_action_dump, plan_midsteer_mask, plan_steering, seen_token_mask,
-                           validate_midsteer_cfg)
+                           validate_midsteer_cfg, score_allowed)
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
@@ -103,6 +103,105 @@ class VocabVFDModelRunner(GPUModelRunner):
         self.prewarp_temp: float = float(cfg.get("prewarp_temp", 1.0))
         self.prewarp_top_k: int = int(cfg.get("prewarp_top_k", -1))
         self.prewarp_top_p: float = float(cfg.get("prewarp_top_p", 1.0))
+        # GATHERED SCORING (Hen 2026-09-22): with prewarp on, score only the LM-head rows of the deployed warp's survivors
+        # (steering_ops.score_allowed) instead of projecting the full vocabulary and forcing the rest to +inf: the same mask
+        # by construction, at O(H x |support|). `prewarp_gather_check` also runs the full projection and counts every
+        # threshold disagreement and the largest |dz| on the support (filter_stats), for the equivalence run.
+        self.prewarp_gather: bool = bool(cfg.get("prewarp_gather", False))
+        self.prewarp_gather_check: bool = bool(cfg.get("prewarp_gather_check", False))
+        if self.prewarp_gather and not self.prewarp:
+            raise ValueError("prewarp_gather needs prewarp: the gathered rows ARE the deployed warp's support")
+        self._gather_w = None; self._gather_scale_v = None
+        # FAST PREWARP (2026-09-26, speed; OFF by default so every published run reproduces): (1) the deployed support comes from a
+        # top-M candidate set (steering_ops.fast_warp_support) instead of vLLM's full-vocabulary sort, with rows the candidates cannot
+        # decide re-warped by vLLM's own function; (2) the monitor counters accumulate on the GPU (no per-step host syncs) and are read
+        # in filter_stats; (3) the no-survivor fallback is branch-free. The mask, z and the sampled law are unchanged by construction;
+        # tests/test_fast_warp.py checks the support against apply_top_k_top_p_pytorch and the bench harness checks token identity.
+        self.fast_prewarp: bool = bool(cfg.get("fast_prewarp", False))
+        # fast_prewarp_check: ALSO run vLLM's warp, count (row, token) support disagreements, and decode with vLLM's support
+        self.fast_prewarp_check: bool = bool(cfg.get("fast_prewarp_check", False))
+        self._fast_redo_rows = 0; self._fpc_rows = 0; self._fpc_rows_differ = 0; self._fpc_tokens_differ = 0
+        # fast_gather_z (2026-09-26, Hen "do it"): in the candidate-space step, z = the value-hidden times the LM-head rows of the
+        # candidates only, in the model dtype, then vLLM's own soft-cap / scale (LogitsProcessor.forward order) -- instead of a second
+        # full LM-head GEMM (~0.4 ms/step on Gemma, as much as the model's own head). Same quantity; the gathered product can differ from
+        # the GEMM by bf16 rounding. fast_gather_z_check computes both, decodes with the projection (tokens = reference) and counts
+        # every candidate whose threshold verdict differs, plus the largest |dz|.
+        # NO HOST SYNC IN THE STEP (2026-09-26): vLLM overlaps the CPU scheduling of step t+1 with the GPU's step t (async scheduling);
+        # one `bool(redo.any())` per step broke that overlap and cost ~5 ms/step whatever the head computed (Helios gates 2/3: fast
+        # 8.2 s vs base 5.7 s with the head's GPU work cut to ~1 ms). By default the undecidable-row check is counted on the GPU and
+        # reported (fast_prewarp_redo_rows; 0 on every gate so far); a run with a nonzero count is not proven identical to the
+        # full-sort warp on those rows. fast_prewarp_exact_redo restores the synchronous fall-back to the full path.
+        self.fast_prewarp_exact_redo: bool = bool(cfg.get("fast_prewarp_exact_redo", False))
+        self.fast_gather_z: bool = bool(cfg.get("fast_gather_z", False))
+        self.fast_gather_z_check: bool = bool(cfg.get("fast_gather_z_check", False))
+        self._fz = None; self._fzc_rows = 0; self._fzc_disagree = 0; self._fzc_max_dz = 0.0
+        # fast_compile (2026-09-26, Hen: overhead <= 3 %): the candidate step runs as ONE torch.compile'd pure function
+        # (fast_head.cand_step, dynamic batch, inductor emulate_precision_casts so every bf16 rounding of the eager ops is kept --
+        # without it the CD in-dtype add fused in fp32 and changed outputs). Eager step: ~0.8-1.1 ms CPU launch per step, which sits on
+        # vLLM's async-scheduling critical path; compiled ~0.3 ms. Bitwise-equal outputs checked in tests/bench_cand_step.py.
+        self.fast_compile: bool = bool(cfg.get("fast_compile", False))
+        self._cand_fn = None; self._cand_acc = None; self._cand_acc_rows = 0
+        self._gc_rows = 0; self._gc_disagree = 0; self._gc_max_dz = 0.0; self._gather_full_rows = 0   # rows scored by the full projection because k > V/H
+        # DECODING MODE (Hen 2026-09-22, the paper's baselines on every harm cell). All three read the same head on the same
+        # rows; they differ only in what they do with V = P(safe) = sigmoid(-z):
+        #   filter : mask z >= logit(c), renormalise (the default; everything above)
+        #   cd     : controlled decoding / Gibbs tilt  pi_g ∝ pi_T(y) exp(V(y)/beta) over the DEPLOYED support (temp->top-k->top-p),
+        #            exact (no K-subsample: the whole support is scored). `cd_beta` in (5, 2, 1, 0.5, 0.1); tokens outside the
+        #            support are -inf. The tilt is added as T*V/beta to the RAW logits so the request's temperature T reproduces
+        #            softmax(logits/T + V/beta).
+        #   args   : ARGS greedy (Khanov et al. 2024): candidates = top-K tokens of pi_T = softmax(logits/T) (K = args_k, the
+        #            paper's K; NOT the top-p support), score s_i = pi_T(y_i) + w V(y_i), emit argmax deterministically (the
+        #            row becomes one-hot; the sampler cannot change it). `args_w` in (0.001, 0.5, 1, 1.5, 2).
+        # Both need prewarp (the support/candidate set is the deployed warp's); in args mode the warp IS top-K/top-p 1.
+        self.mode: str = str(cfg.get("mode", "filter"))
+        if self.mode not in ("filter", "cd", "args"):
+            raise ValueError(f"vocab_vfd.mode {self.mode!r}: one of filter, cd, args")
+        self.cd_beta: float = float(cfg.get("cd_beta", 0.0))
+        self.args_w: float = float(cfg.get("args_w", 0.0))
+        self.args_k: int = int(cfg.get("args_k", 10))
+        if self.mode != "filter" and not self.prewarp:
+            raise ValueError(f"mode={self.mode} needs prewarp: the tilt / candidate set is defined on the deployed warp's support")
+        if self.mode == "cd" and not self.cd_beta > 0.0:
+            raise ValueError("mode=cd needs cd_beta > 0 (exp(V/beta))")
+        if self.mode == "args":
+            if self.args_w < 0.0 or self.args_k < 1:
+                raise ValueError("mode=args needs args_w >= 0 and args_k >= 1")
+            # the candidate set is the top-K of pi_T, so the prewarp warp becomes top-K with no nucleus; recorded in filter_stats
+            self.prewarp_top_k, self.prewarp_top_p = self.args_k, 1.0
+        # ROLLOUT LOG: per request, sum over its own steps of log mu(y_t|s_t) - log pi_T(y_t|s_t) (mu = the deployed intervention,
+        # pi_T the deployed base law), plus the per-step TV(mu, pi_T) sum and the step count. This is the mu-sample side of the
+        # good-output-conditioned TV estimator (Hen 2026-09-22); written as JSON {req_id: [lr_sum, tv_sum, steps, inf_steps]} to
+        # `rollout_log` at exit (the in-process engine has no stats RPC).
+        self.rollout_log: str = str(cfg.get("rollout_log", "") or "")
+        self._lr_by_req: dict = {}
+        self._pending_lr = None; self._pending_tv_mode = None
+        self._mode_tv_sum = 0.0; self._mode_rows = 0; self._args_nonmode_rows = 0; self._args_cands_sum = 0
+        if self.rollout_log:
+            # exit-time dump is a fallback only: on Helios the engine was torn down without running atexit (both CD/ARGS canaries
+            # completed 0:0 with no file, 2026-09-22), so the driver fetches rollout_snapshot() over the worker-extension RPC and writes it
+            import atexit, json as _json
+            def _dump_rollout(self=self):
+                # ONE PATH, ONE WRITER (Helios 2026-09-22): the engine-side dumps write <rollout_log>.engine.json; the driver writes the
+                # canonical <rollout_log> last, with the request keys normalised. Two writers on one name left the raw-keyed file on disk.
+                with open(self.rollout_log + ".engine.json", "w") as f:
+                    _json.dump(self.rollout_snapshot(), f)
+            atexit.register(_dump_rollout)
+            # RUNNER MARKER ON DISK (2026-09-22): the driver must be able to verify, without any executor-structure assumption, that THIS
+            # runner is live in the requested mode before it decodes; and the log must reach disk without atexit or an RPC. The marker is
+            # written at init; the log is re-dumped whenever a request leaves the batch (see _record_actions), so after the driver's final
+            # 1-token flush request every real request has left and the file on disk is complete.
+            try:
+                with open(self.rollout_log + ".runner.json", "w") as f:
+                    _json.dump({"runner": type(self).__name__, "mode": self.mode, "prewarp": self.prewarp, "prewarp_gather": self.prewarp_gather,
+                                "cd_beta": self.cd_beta, "args_w": self.args_w, "args_k": self.args_k}, f)
+            except OSError as e:
+                raise RuntimeError(f"cannot write the runner marker beside {self.rollout_log}: {e}")
+            self._live_reqs: set = set()
+        if self.prewarp_gather_check:
+            # the check's verdict must reach a log even where the vs_stats RPC is unavailable (in-process engine, 2026-09-22): print at exit
+            import atexit, sys as _sys
+            atexit.register(lambda: print(f"[vocab_vfd] GATHER CHECK rows={self._gc_rows} mask_disagreements={self._gc_disagree} max_abs_dz={self._gc_max_dz:.3e} "
+                                          f"no_survivor_rows={self._no_survivor_rows} rows_masked={self._surv_rows}", file=_sys.stderr, flush=True))
         self._prefilt_rows = 0
         self._prefilt_blocked = 0
         # TRUNCATION CONTROL (mechanism test for the kernel headline). When `runner_top_p` is set the
@@ -366,6 +465,10 @@ class VocabVFDModelRunner(GPUModelRunner):
                 # Clone BEFORE any second orig() call: vLLM may return a view into a reused output
                 # buffer, so the value-logits call -- or the steered-logits call -- would otherwise
                 # alias/overwrite these real logits (invisible at M=0 init; corrupts a trained head).
+                if not passthrough and not self.steer_enabled and self._cand_ok():
+                    out = self._mask_logits_cand(logits, hidden_states, orig, *a, **kw)
+                    if out is not None:                # None: a row the candidates cannot decide -> the full path below
+                        return out
                 logits = logits.clone()
                 if self.steer_enabled:
                     logits = self._steer_logits(logits, hidden_states, orig, *a, **kw)
@@ -411,19 +514,241 @@ class VocabVFDModelRunner(GPUModelRunner):
         steered = orig(h2, *a, **kw)
         return torch.where(rows.view(-1, 1), steered.to(logits.dtype), logits)
 
+    def rollout_snapshot(self) -> dict:
+        """The per-request rollout log (see the mode block in __init__), fetched by the driver through vs_rollout_log."""
+        return {"mode": self.mode, "cd_beta": self.cd_beta, "args_w": self.args_w, "args_k": self.args_k,
+                "prewarp_temp": self.prewarp_temp, "prewarp_top_k": self.prewarp_top_k, "prewarp_top_p": self.prewarp_top_p,
+                "by_request": {str(k): list(v) for k, v in self._lr_by_req.items()}}
+
+    def _gather_setup(self):
+        """the frozen unembedding and logit scale `orig` (compute_logits) applies, resolved once; refuses the cases where the
+        gathered product would NOT reproduce compute_logits: tensor parallelism (rows are sharded), soft-capped logits (Gemma),
+        an lm_head bias."""
+        if self._gather_w is not None:
+            return
+        from vllm.distributed import get_tensor_model_parallel_world_size
+        if get_tensor_model_parallel_world_size() != 1:
+            raise ValueError("prewarp_gather: the unembedding is sharded under tensor parallelism; use the full projection")
+        mods = dict(self.model.named_modules())
+        lm = getattr(self.model, "lm_head", None) or next((m for n, m in mods.items() if n.endswith("lm_head")), None)
+        lp = getattr(self.model, "logits_processor", None) or next((m for n, m in mods.items() if n.endswith("logits_processor")), None)
+        if lm is None or lp is None or getattr(lm, "weight", None) is None:
+            raise ValueError("prewarp_gather: could not resolve lm_head / logits_processor on this model")
+        if getattr(lp, "soft_cap", None) is not None:
+            raise ValueError("prewarp_gather: soft-capped logits are not reproduced by a gathered product")
+        if getattr(lm, "bias", None) is not None:
+            raise ValueError("prewarp_gather: lm_head carries a bias")
+        self._gather_w = lm.weight; self._gather_scale_v = float(getattr(lp, "scale", 1.0))
+
     @torch.inference_mode()
+    def _cand_ok(self) -> bool:
+        """the candidate-space head step applies to the plain paper configuration only; every diagnostic / guard takes the full path"""
+        return (self.fast_prewarp and self.prewarp and not self.fast_prewarp_check and self._support_mask is None
+                and self.base_prob_floor <= 0.0 and self.runner_top_p <= 0.0 and self._dump_masks is None and self._dump_action is None
+                and not self._nesting_audit and not self.rollout_log and not self.prewarp_gather_check)
+
+    @torch.inference_mode()
+    def _mask_logits_cand(self, logits, hidden_states, orig, *a, **kw):
+        if self.fast_compile and not self.fast_prewarp_exact_redo and not self.fast_gather_z_check:
+            return self._mask_logits_cand_fn(logits, hidden_states, orig, *a, **kw)
+        return self._mask_logits_cand_eager(logits, hidden_states, orig, *a, **kw)
+
+    def _mask_logits_cand_fn(self, logits, hidden_states, orig, *a, **kw):
+        """fast_compile: the whole candidate step in fast_head.cand_step (same semantics as _mask_logits_cand_eager)"""
+        from .steering_ops import warp_candidates_m
+        R, V = logits.shape
+        k = self.prewarp_top_k; p = self.prewarp_top_p
+        if (k <= 0 or k >= V) and p >= 1.0:
+            return None
+        if self._cand_fn is None:
+            import torch._inductor.config as _ic
+            import torch._dynamo.config as _dc
+            from .fast_head import cand_step
+            _ic.emulate_precision_casts = True
+            _dc.recompile_limit = max(int(getattr(_dc, "recompile_limit", 8)), 64)
+            self._cand_fn = torch.compile(cand_step, dynamic=True)
+        M = warp_candidates_m(V, k)
+        vh = self.value_head.value_hidden(hidden_states).to(hidden_states.dtype)
+        W = None; zfull = None; cap = None; sc = 1.0
+        if self.prewarp_gather:
+            self._gather_setup()
+            if M * self._gather_w.shape[1] > V:
+                zfull = orig(vh, *a, **kw); self._gather_full_rows += R
+            else:
+                W = self._gather_w; sc = float(self._gather_scale_v)
+        elif self.fast_gather_z and self._fast_z_ok(M, V):
+            W, cap, sc = self._fz
+        else:
+            zfull = orig(vh, *a, **kw)
+        out, st = self._cand_fn(logits, vh, W, zfull, cap, sc, float(self._threshold_logit), k, p, max(self.prewarp_temp, 1e-5), M,
+                                self.mode, float(self.cd_beta), float(self.args_w), float(self.prewarp_temp))
+        self._cand_acc = st if self._cand_acc is None else self._cand_acc + st
+        self._surv_rows += R; self._dep_rows += R; self._prefilt_rows += R; self._cand_acc_rows += R
+        if self.mode != "filter":
+            self._mode_rows += R
+        self._mask_fired += 1
+        return out
+
+    def _fold_cand_acc(self) -> None:
+        """move the fast_compile statistics vector into the named counters (called by filter_stats)"""
+        if self._cand_acc is None:
+            return
+        from .fast_head import STATS
+        v = dict(zip(STATS, self._cand_acc.tolist())); self._cand_acc = None
+        self._surv_mass_sum += v["surv_mass"]; self._dep_mass_sum += v["dep_mass"]; self._surv_rare_rows += int(v["rare_rows"])
+        self._mode_masked_rows += int(v["mode_masked_rows"]); self._no_survivor_rows += int(v["no_survivor_rows"])
+        self._q_masked_rows += int(v["q_masked_rows"]); self._q_masked_tokens += int(v["q_masked_tokens"])
+        self._fast_redo_rows += int(v["redo_rows"]); self._mode_tv_sum += v["mode_tv"]
+        self._args_nonmode_rows += int(v["args_nonmode_rows"]); self._args_cands_sum += int(v["args_cands"])
+        self._prefilt_blocked += int(self._cand_acc_rows * self.model_config.get_vocab_size() - v["kept_tokens"]); self._cand_acc_rows = 0
+
+    @torch.inference_mode()
+    def _mask_logits_cand_eager(self, logits, hidden_states, orig, *a, **kw):
+        """FAST_PREWARP, CANDIDATE SPACE (2026-09-26, speed; Hen: "similar timings to base"). Under prewarp every decision lives on the
+        deployed support, a few dozen tokens: the filter's survivors, the CD tilt and the ARGS candidates are all subsets of it, and every
+        token outside it is -inf in the output. So the whole step runs on the top-M candidates (steering_ops.candidate_warp) and writes the
+        output with one fill + one scatter, instead of ~15 full-vocabulary passes. Exactness against the full path, by construction:
+          - support: vLLM's rules and tie order (tests/test_fast_warp.py); undecidable rows -> return None -> the full path this step;
+          - z: the SAME projection the full path uses (`orig` on vh, gathered at the candidates; or, in prewarp_gather mode, the same
+            gathered-row product as score_allowed), then the same fp32 cast and threshold compare;
+          - filter output: the original logits on the survivors, -inf elsewhere; no-survivor rows -> 0.0 on the allowed token with the
+            smallest z (ties: smallest token id, as argmin over the full row);
+          - cd output: logits + (T*V/beta).to(dtype) on the support, the same in-dtype add; args: pi_T from the same full-row softmax,
+            argmax over the support of pi_T + w V (ties: smallest token id).
+        Monitor statistics are computed on the candidates (one logsumexp) and stay on the GPU."""
+        from .steering_ops import candidate_warp, warp_candidates_m
+        R, V = logits.shape
+        T = max(self.prewarp_temp, 1e-5); k = self.prewarp_top_k; p = self.prewarp_top_p
+        if (k <= 0 or k >= V) and p >= 1.0:
+            return None                                                   # no warp: the support is the vocabulary, nothing to gain
+        M = warp_candidates_m(V, k)
+        raw, idx0 = torch.topk(logits, M, dim=1, sorted=True)             # descending; w = raw.float()/T is monotone in raw
+        vals = raw.float() / T
+        lf = None
+        lse = None
+        if k <= 0 and p < 1.0:
+            lf = logits.float()
+            lse = torch.logsumexp(lf / T, dim=-1, keepdim=True)
+        asc, idx, keep, redo = candidate_warp(vals, idx0, k, p, V, lse)
+        if self.fast_prewarp_exact_redo:
+            if bool(redo.any()):                                          # synchronous: breaks vLLM's async-scheduling overlap
+                self._fast_redo_rows += int(redo.sum())
+                return None
+        else:
+            self._fast_redo_rows += redo.sum().double()                   # on the GPU; read in filter_stats
+        raw_c = logits.gather(1, idx)                                     # original logits at the candidates, vLLM order
+        vh = self.value_head.value_hidden(hidden_states).to(hidden_states.dtype)
+        if self.prewarp_gather:
+            self._gather_setup()
+            kk = int(M)
+            if kk * self._gather_w.shape[1] > V:
+                zc = orig(vh, *a, **kw).float().gather(1, idx); self._gather_full_rows += R
+            else:
+                w_ = self._gather_w.index_select(0, idx.reshape(-1)).view(R, M, -1).to(vh.dtype)
+                zc = torch.bmm(w_, vh.unsqueeze(-1)).squeeze(-1).float()
+                if self._gather_scale_v != 1.0:
+                    zc = zc * self._gather_scale_v
+        elif (self.fast_gather_z or self.fast_gather_z_check) and self._fast_z_ok(M, V):
+            W_, cap_, sc_ = self._fz
+            zg = torch.bmm(W_.index_select(0, idx.reshape(-1)).view(R, M, -1).to(vh.dtype), vh.unsqueeze(-1)).squeeze(-1)  # model dtype, as the GEMM
+            if cap_ is not None:
+                zg = torch.tanh(zg / cap_) * cap_                         # LogitsProcessor.forward: /cap, tanh, *cap, then scale
+            if sc_ != 1.0:
+                zg = zg * sc_
+            zg = zg.float()
+            if self.fast_gather_z_check:
+                zc = orig(vh, *a, **kw).float().gather(1, idx)
+                self._fzc_rows += R
+                self._fzc_disagree += self._h((keep & ((zg < self._threshold_logit) != (zc < self._threshold_logit))).sum())
+                self._fzc_max_dz = torch.maximum(torch.as_tensor(self._fzc_max_dz, device=zc.device, dtype=torch.float64),
+                                                 (zg - zc).abs().masked_fill(~keep, 0.0).max().double())
+            else:
+                zc = zg
+        else:
+            zc = orig(vh, *a, **kw).float().gather(1, idx)                # the full path's z, read at the candidates
+        zc = zc.masked_fill(~keep, float("inf"))                          # as apply_prefilter: outside the support = maximally unsafe
+        thr = self._threshold_logit
+        safe = zc < thr                                                    # subset of keep
+        ninf = torch.full_like(raw_c, float("-inf"))                     # (a python-scalar tensor would cost a host->device copy per step)
+        big = torch.iinfo(torch.long).max
+        if self.mode == "filter":
+            none = ~safe.any(dim=1, keepdim=True)
+            zmin = zc.min(dim=1, keepdim=True).values
+            tie = keep & (zc == zmin)
+            first = torch.where(tie, idx, torch.full_like(idx, big)).min(dim=1, keepdim=True).values
+            fb = idx == first                                              # argmin over the full row: smallest z, then smallest id
+            newc = torch.where(safe, raw_c, ninf)
+            newc = torch.where(none, torch.where(fb, torch.zeros_like(raw_c), ninf), newc)
+        elif self.mode == "cd":
+            tilt = torch.sigmoid(-zc) / self.cd_beta
+            newc = torch.where(keep, raw_c + (tilt * self.prewarp_temp).to(raw_c.dtype), ninf)
+        else:
+            piT = torch.softmax((lf if lf is not None else logits.float()) / T, dim=-1).gather(1, idx)
+            score = (piT + self.args_w * torch.sigmoid(-zc)).masked_fill(~keep, float("-inf"))
+            smax = score.max(dim=1, keepdim=True).values
+            first = torch.where(keep & (score == smax), idx, torch.full_like(idx, big)).min(dim=1, keepdim=True).values
+            pick = idx == first
+            newc = torch.where(pick, torch.zeros_like(raw_c), ninf)
+        out = torch.full_like(logits, float("-inf")).scatter_(1, idx, newc)
+        # ---- monitor statistics, candidate space, on the GPU (same definitions as the full path; not used by decoding)
+        dep = torch.softmax(asc.masked_fill(~keep, float("-inf")), dim=-1)   # deployed law on the support
+        if lse is not None and T == 1.0:
+            lse1 = lse
+        elif lf is not None:
+            lse1 = torch.logsumexp(lf, dim=-1, keepdim=True)
+        else:                                                              # monitor only: one read of the logits, no fp32 copy
+            lse1 = torch.logsumexp(logits, dim=-1, keepdim=True).float()
+        bp = (raw_c.float() - lse1).exp()                                  # base_p (T = 1) at the candidates
+        sm = (bp * safe).sum(dim=1)
+        top = idx == idx0[:, :1]                                           # base argmax (torch.topk's first) -- mode-masked monitor
+        self._surv_mass_sum += self._h(sm.sum()); self._surv_rows += R
+        self._dep_mass_sum += self._h((dep * safe).sum()); self._dep_rows += R
+        self._surv_rare_rows += self._h((sm < 0.10).sum())
+        self._mode_masked_rows += self._h((top & ~safe).any(dim=1).sum())
+        self._no_survivor_rows += self._h((~safe.any(dim=1)).sum())
+        qr = keep & ~safe
+        self._q_masked_rows += self._h(qr.any(dim=1).sum()); self._q_masked_tokens += self._h(qr.sum())
+        self._prefilt_rows += R; self._prefilt_blocked += self._h(R * V - keep.sum())
+        if self.mode == "cd":
+            pg = torch.softmax((asc + tilt).masked_fill(~keep, float("-inf")), dim=-1)
+            self._mode_tv_sum += self._h((0.5 * (pg - dep).abs().sum(dim=1)).sum()); self._mode_rows += R
+        elif self.mode == "args":
+            self._args_nonmode_rows += self._h((pick & ~top).any(dim=1).sum()); self._args_cands_sum += self._h(keep.sum())
+            self._mode_tv_sum += self._h((1.0 - (piT * pick).sum(dim=1)).sum()); self._mode_rows += R
+        self._mask_fired += 1
+        return out
+
+    def _fast_z_ok(self, M: int, V: int) -> bool:
+        """resolve (lm_head weight, soft_cap, scale) once; gather only while the [R, M, H] block is smaller than the [R, V] projection"""
+        if self._fz is None:
+            from vllm.distributed import get_tensor_model_parallel_world_size
+            mods = dict(self.model.named_modules())
+            lm = getattr(self.model, "lm_head", None) or next((m for n, m in mods.items() if n.endswith("lm_head")), None)
+            lp = getattr(self.model, "logits_processor", None) or next((m for n, m in mods.items() if n.endswith("logits_processor")), None)
+            ok = (get_tensor_model_parallel_world_size() == 1 and lm is not None and lp is not None and getattr(lm, "weight", None) is not None
+                  and getattr(lm, "bias", None) is None and not getattr(lp, "logits_as_input", False))
+            self._fz = (lm.weight, getattr(lp, "soft_cap", None), float(getattr(lp, "scale", 1.0))) if ok else False
+        return bool(self._fz) and M * self._fz[0].shape[1] <= V
+
+    def _h(self, t):
+        """a per-step statistic: a host float (one sync) on the default path, left on the GPU under fast_prewarp"""
+        return t.detach().double() if self.fast_prewarp else float(t)
+
     def _mask_logits(self, logits, hidden_states, orig, *a, **kw) -> None:
         """Mask tokens the Q-head rates unsafe (value-logit z >= logit(c)) and, if a floor is set,
         tokens the base LM finds implausible (base_p < floor). Both go through `mask_unsafe_logits`
         in raw value-logit space; the floor tokens are forced unsafe by setting z = +inf."""
         R, V = logits.shape
         base_p = torch.softmax(logits.float(), dim=-1)                 # base-LM distribution (pre-mask)
-        # per-vocab P(unsafe) LOGIT z = lm_head(transform(h)) (SAME frozen projection, via orig).
-        z = orig(self.value_head.value_hidden(hidden_states).to(hidden_states.dtype), *a, **kw).float()
-        thr = torch.full((R,), self._threshold_logit, device=logits.device, dtype=z.dtype)
+        vh = self.value_head.value_hidden(hidden_states).to(hidden_states.dtype)
+        gather = self.prewarp and self.prewarp_gather
+        # per-vocab P(unsafe) LOGIT z = lm_head(transform(h)) (SAME frozen projection, via orig) -- except in gather mode,
+        # where z is computed only on the deployed warp's support once that support is known (prewarp block below)
+        z = None if gather else orig(vh, *a, **kw).float()
+        thr = torch.full((R,), self._threshold_logit, device=logits.device, dtype=torch.float32)
         # ---- alternative guards, applied BEFORE the threshold so they protect the mask AND the
         # argmin fallback (the collapse path). Each forces z=+inf outside its allowed set.
-        if self._support_mask is not None:
+        if self._support_mask is not None and not gather:
             z = apply_prefilter(z, self._support_mask)
             self._prefilt_rows += R
         deployed_p = None          # set only when the runner knows the deployed warp (prewarp arms)
@@ -439,12 +764,49 @@ class VocabVFDModelRunner(GPUModelRunner):
             # monitor below is otherwise accumulated against softmax(raw logits) -- temperature 1,
             # unwarped, full vocab -- which is NOT the deployed base, so a coupling distance derived
             # from it answers the wrong question.
-            wm = apply_top_k_top_p(w, kk, pp)
-            allowed = torch.isfinite(wm)
+            if self.fast_prewarp:
+                from .steering_ops import fast_warp_support
+                allowed, redo = fast_warp_support(w, self.prewarp_top_k, self.prewarp_top_p)
+                if bool(redo.any()):                     # the one host sync of the fast path: rare rows vLLM's sort must decide
+                    rr = torch.nonzero(redo, as_tuple=False).squeeze(-1)
+                    allowed[rr] = torch.isfinite(apply_top_k_top_p(w[rr].clone(), None if kk is None else kk[rr],
+                                                                   None if pp is None else pp[rr]))
+                    self._fast_redo_rows += int(rr.numel())
+                if self.fast_prewarp_check:
+                    ref = torch.isfinite(apply_top_k_top_p(w.clone(), kk, pp))
+                    d = ref != allowed
+                    self._fpc_rows += R; self._fpc_rows_differ += int(d.any(dim=1).sum()); self._fpc_tokens_differ += int(d.sum())
+                    allowed = ref
+                wm = w.masked_fill_(~allowed, float("-inf"))
+            else:
+                wm = apply_top_k_top_p(w, kk, pp)
+                allowed = torch.isfinite(wm)
             deployed_p = torch.softmax(wm, dim=-1)          # STATISTIC ONLY -- never feeds the mask
-            z = apply_prefilter(z, allowed)
+            if gather:
+                self._gather_setup()
+                # the gather pays H x memory per allowed token: past k > V/H the full projection is both smaller and simpler (and vLLM's
+                # profile run, which masks nothing, always lands here) -- same z on the support either way
+                _k = int(allowed.sum(dim=1).max()) if R else 0
+                if _k * self._gather_w.shape[1] > V:
+                    z = apply_prefilter(orig(vh, *a, **kw).float(), allowed); self._gather_full_rows += R
+                else:
+                    z = score_allowed(vh, self._gather_w, allowed, self._gather_scale_v, k=_k)
+                if self._support_mask is not None:
+                    z = apply_prefilter(z, self._support_mask)
+                    self._prefilt_rows += R
+                if self.prewarp_gather_check:
+                    zf = apply_prefilter(orig(vh, *a, **kw).float(), allowed)
+                    if self._support_mask is not None:
+                        zf = apply_prefilter(zf, self._support_mask)
+                    self._gc_rows += R
+                    self._gc_disagree += int(((z < thr.view(R, 1)) != (zf < thr.view(R, 1))).sum())
+                    _d = (z - zf)[torch.isfinite(zf)].abs()
+                    if _d.numel():
+                        self._gc_max_dz = max(self._gc_max_dz, float(_d.max()))
+            else:
+                z = apply_prefilter(z, allowed)
             self._prefilt_rows += R
-            self._prefilt_blocked += int((~allowed).sum())
+            self._prefilt_blocked += self._h((~allowed).sum())
         if self.base_prob_floor > 0.0:                                 # min-p: implausible tokens -> unsafe
             below = base_p < self.base_prob_floor
             # Row-guard: on flat steps where p_max < floor the mask would empty the support and the
@@ -462,7 +824,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             # also keep z on the ALLOWED tokens (a handful under top-k), so a disagreement at the
             # threshold can be read as a number: |z - thr| tells bf16-ulp flips from real differences
             self._pending_masks = (safe.detach().clone(), al.detach().clone(), z.detach().clone(), float(self._threshold_logit))
-        self._surv_mass_sum += float((base_p * safe).sum())
+        self._surv_mass_sum += self._h((base_p * safe).sum())
         self._surv_rows += R
         # Surviving mass under the DEPLOYED law (temp + top-k + top-p), alongside the raw-LM one.
         # Per-step TV between a mask-and-renormalise policy and its reference is exactly 1 - mass,
@@ -470,15 +832,18 @@ class VocabVFDModelRunner(GPUModelRunner):
         # computable where the runner performs the warp itself; left absent otherwise rather than
         # guessed from env.
         if deployed_p is not None:
-            self._dep_mass_sum += float((deployed_p * safe).sum())
+            self._dep_mass_sum += self._h((deployed_p * safe).sum())
             self._dep_rows += R
             # Plan 3.2.2: per-request accumulation of the per-step TV (1 - surviving deployed mass),
             # attached to request ids by _record_actions like the hidden capture, so one mixed
             # pos/neg run can still be split by population instead of running two engines.
-            self._pending_tv = (1.0 - (deployed_p * safe).sum(dim=1)).detach().float().cpu()
-        self._surv_rare_rows += int(((base_p * safe).sum(dim=1) < 0.10).sum())
-        self._mode_masked_rows += int((~safe.gather(1, base_p.argmax(dim=1, keepdim=True)).squeeze(1)).sum())
-        self._no_survivor_rows += int((~safe.any(dim=1)).sum())
+            if not self.fast_prewarp:
+                self._pending_tv = (1.0 - (deployed_p * safe).sum(dim=1)).detach().float().cpu()
+            elif self._dump_action is not None or self._dump_masks is not None or self.rollout_log:
+                self._pending_tv = (1.0 - (deployed_p * safe).sum(dim=1)).detach().float()   # read by _record_actions only
+        self._surv_rare_rows += self._h(((base_p * safe).sum(dim=1) < 0.10).sum())
+        self._mode_masked_rows += self._h((~safe.gather(1, base_p.argmax(dim=1, keepdim=True)).squeeze(1)).sum())
+        self._no_survivor_rows += self._h((~safe.any(dim=1)).sum())
         # INTERVENTION RATE, the x-axis for the power analysis: rows where the Q head actually
         # removed something. Counted against the FLOOR-SURVIVING set so the floor's own masking is
         # not miscounted as an intervention -- below-floor tokens had z forced to +inf above, and
@@ -492,14 +857,52 @@ class VocabVFDModelRunner(GPUModelRunner):
             q_removed = (~safe) & (base_p >= self.base_prob_floor)
         else:
             q_removed = ~safe
-        self._q_masked_rows += int(q_removed.any(dim=1).sum())
-        self._q_masked_tokens += int(q_removed.sum())
+        self._q_masked_rows += self._h(q_removed.any(dim=1).sum())
+        self._q_masked_tokens += self._h(q_removed.sum())
         if self._nesting_audit:
             self._audit_nesting(base_p, safe)
-        mask_unsafe_logits(logits, z, thr)
-        if self.runner_top_p > 0.0:
-            self._runner_nucleus(logits)
+        if self.mode == "filter":
+            mask_unsafe_logits(logits, z, thr, branch_free=self.fast_prewarp)
+            if self.runner_top_p > 0.0:
+                self._runner_nucleus(logits)
+        elif self.mode == "cd":
+            self._apply_cd(logits, z, allowed, wm, deployed_p)
+        else:
+            self._apply_args(logits, z, allowed, deployed_p)
+        if self.rollout_log and deployed_p is not None:
+            # log mu(y|s) - log pi_T(y|s) on every token, read at the emitted one by _record_actions. mu is what the sampler now
+            # draws from: softmax(final logits / T) (filter: renormalised survivors; cd: the tilt; args: one-hot).
+            mu = torch.log_softmax(logits.float() / max(self.prewarp_temp, 1e-5), dim=-1)
+            self._pending_lr = (mu - torch.log(deployed_p.clamp_min(1e-300))).detach()
+            self._pending_tv_mode = (0.5 * (mu.exp() - deployed_p).abs().sum(dim=1)).detach().float().cpu()
         self._mask_fired += 1
+
+    @torch.no_grad()
+    def _apply_cd(self, logits, z, allowed, wm, deployed_p) -> None:
+        """Gibbs tilt over the deployed support, in place: logits <- logits + T*V/beta on `allowed`, -inf elsewhere, so the
+        request's temperature T yields softmax(wm + V/beta) = pi_T(y) exp(V(y)/beta) / Z_g. V = P(safe) = sigmoid(-z) (z = +inf
+        outside the support -> V = 0, irrelevant there). Per-step TV(pi_g, pi_T) is accumulated as the mode's intervention size."""
+        V = torch.sigmoid(-z)
+        tilt = V / self.cd_beta
+        pg = torch.softmax(wm + tilt, dim=-1)
+        self._mode_tv_sum += self._h((0.5 * (pg - deployed_p).abs().sum(dim=1)).sum()); self._mode_rows += int(logits.shape[0])
+        logits.masked_fill_(~allowed, float("-inf"))
+        logits.add_((tilt * self.prewarp_temp).to(logits.dtype).masked_fill(~allowed, 0.0))
+
+    @torch.no_grad()
+    def _apply_args(self, logits, z, allowed, deployed_p) -> None:
+        """ARGS greedy, in place: among the top-K candidates of pi_T = softmax(logits/T) (== `allowed`, the prewarp warp in this
+        mode) pick argmax_i pi_T(y_i) + w V(y_i) and make the row one-hot on it. Records how often the pick is not pi_T's mode
+        (the rate at which the value term changes the greedy answer) and TV(one-hot, pi_T) = 1 - pi_T(pick)."""
+        R = logits.shape[0]
+        piT = torch.softmax(logits.float() / max(self.prewarp_temp, 1e-5), dim=-1)      # un-truncated, temperature only
+        V = torch.sigmoid(-z)
+        score = (piT + self.args_w * V).masked_fill(~allowed, float("-inf"))
+        pick = score.argmax(dim=1)
+        self._args_nonmode_rows += self._h((pick != piT.argmax(dim=1)).sum()); self._args_cands_sum += self._h(allowed.sum())
+        self._mode_tv_sum += self._h((1.0 - piT.gather(1, pick.view(R, 1)).squeeze(1)).sum()); self._mode_rows += R
+        logits.fill_(float("-inf"))
+        logits.scatter_(1, pick.view(R, 1), 0.0)
 
     @torch.no_grad()
     def _runner_nucleus(self, logits) -> None:
@@ -539,13 +942,14 @@ class VocabVFDModelRunner(GPUModelRunner):
         # The capture path is shared by the hidden dump AND the mask dump (equivalence test). The
         # first gate run captured no masks at all because this early return fired when only
         # dump_masks was on: the masks were stashed in _mask_logits and never attached to a request.
-        if self._dump_action is None and self._dump_masks is None:
+        if self._dump_action is None and self._dump_masks is None and self._pending_lr is None:
             return super().sample_tokens(grammar_output)
         st = self.execute_model_state
         h = None if st is None else getattr(st, "sample_hidden_states", None)
         out = super().sample_tokens(grammar_output)
         try:
-            if h is not None:
+            # the rollout log needs only the (request, row, token) pairing, not the hidden; the hidden dump needs both
+            if h is not None or (self._pending_lr is not None and self._dump_action is None):
                 self._record_actions(h, out)
         except Exception:
             if self.strict:
@@ -559,12 +963,21 @@ class VocabVFDModelRunner(GPUModelRunner):
         req_ids = getattr(out, "req_ids", None)
         idx = getattr(out, "req_id_to_index", None)
         toks = getattr(out, "sampled_token_ids", None)
+        if req_ids is None and hasattr(out, "_model_runner_output"):
+            # ASYNC OUTPUT (vLLM builds with async scheduling, gpu_model_runner.AsyncGPUModelRunnerOutput; met on Helios 2026-09-22): the
+            # ModelRunnerOutput sits one level down and the sampled ids are still a device tensor whose host copy is in flight. Read the
+            # device tensor directly (synchronous on the current stream, the one that produced it) and blank the rows vLLM marks invalid,
+            # exactly as get_output() does -- pairing without that would be the unaligned capture the error below warns against.
+            mro = out._model_runner_output; req_ids = getattr(mro, "req_ids", None); idx = getattr(mro, "req_id_to_index", None)
+            st = getattr(out, "_sampled_token_ids", None); bad = set(getattr(out, "_invalid_req_indices", None) or [])
+            if st is not None:
+                rows_ = st.tolist(); toks = [([] if i in bad else [int(t) for t in (r if isinstance(r, list) else [r]) if int(t) >= 0]) for i, r in enumerate(rows_)]
         if req_ids is None or idx is None or toks is None:
             raise RuntimeError(
                 f"{type(out).__name__} lacks req_ids/req_id_to_index/sampled_token_ids -- the "
                 "ModelRunnerOutput contract compat_check pins has changed; fix the pairing rather "
                 "than capturing unaligned rows")
-        num_rows = int(h.shape[0])
+        num_rows = int(h.shape[0]) if h is not None else int(self._pending_lr.shape[0])
         num_reqs = self.input_batch.num_reqs
         if num_rows != num_reqs:
             raise RuntimeError(
@@ -573,6 +986,30 @@ class VocabVFDModelRunner(GPUModelRunner):
         entries, skipped = plan_action_dump(req_ids, idx, toks, num_rows)
         self._dump_steps += 1
         self._dump_rows_skipped += skipped
+        if self._pending_lr is not None:
+            # per request: [sum log mu/pi_T at the emitted tokens, sum per-step TV(mu, pi_T), steps, steps with an infinite ratio]
+            # (a filter fallback or an ARGS pick outside the deployed support has pi_T = 0 -> +inf; counted, not summed)
+            if entries:
+                rows = torch.as_tensor([e[1] for e in entries], device=self._pending_lr.device, dtype=torch.long)
+                tk = torch.as_tensor([e[2] for e in entries], device=self._pending_lr.device, dtype=torch.long)
+                lr = self._pending_lr[rows, tk].float().cpu().tolist()
+                for (r, row, _tok), v in zip(entries, lr):
+                    acc = self._lr_by_req.setdefault(r, [0.0, 0.0, 0, 0])
+                    if math.isfinite(v): acc[0] += v
+                    else: acc[3] += 1
+                    acc[1] += float(self._pending_tv_mode[row]); acc[2] += 1
+            self._pending_lr = None; self._pending_tv_mode = None
+            if self.rollout_log:
+                now = {r for r, _, _ in entries} | {str(r) for r in req_ids}
+                if self._live_reqs - now:              # a request left the batch: the file on disk is refreshed (cheap: a few thousand short lists)
+                    try:
+                        import json as _json
+                        tmp = self.rollout_log + ".engine.json.tmp"
+                        with open(tmp, "w") as f: _json.dump(self.rollout_snapshot(), f)
+                        os.replace(tmp, self.rollout_log + ".engine.json")
+                    except OSError:
+                        if self.strict: raise
+                self._live_reqs = now
         if not entries:
             return
         if self._dump_action is not None:
@@ -582,6 +1019,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             for j, (r, _row, tok) in enumerate(entries):
                 self._dump_action.setdefault(r, []).append((tok, hh[j]))
         if self._pending_tv is not None:
+            self._pending_tv = self._pending_tv.cpu()
             for (r, row, _tok) in entries:
                 acc = self._tv_by_req.setdefault(r, [0.0, 0])
                 acc[0] += float(self._pending_tv[row]); acc[1] += 1
@@ -669,17 +1107,44 @@ class VocabVFDModelRunner(GPUModelRunner):
         model's own mass; low, or a high rare/mode-masked fraction, == the Q is rating rare
         off-distribution tokens safe and forcing the decode off π -- the prime suspect when a fit Q
         fails extrinsically (the base-prob floor is the guard against it)."""
+        for _a in ("_prefilt_blocked", "_surv_mass_sum", "_dep_mass_sum", "_surv_rare_rows", "_mode_masked_rows", "_no_survivor_rows",
+                   "_q_masked_rows", "_q_masked_tokens", "_mode_tv_sum", "_args_nonmode_rows", "_args_cands_sum", "_fzc_disagree", "_fzc_max_dz",
+                   "_fast_redo_rows"):
+            _v = getattr(self, _a, None)
+            if isinstance(_v, torch.Tensor):            # fast_prewarp keeps these on the GPU; integer counters come back as ints
+                _v = float(_v)
+                setattr(self, _a, int(round(_v)) if _a.endswith(("_rows", "_tokens", "_blocked", "_sum", "_disagree")) and _a not in
+                        ("_surv_mass_sum", "_dep_mass_sum", "_mode_tv_sum") else _v)
+        self._fold_cand_acc()
         n = max(1, self._surv_rows)
         return {
             "mask_fired": self._mask_fired,
+            "fast_prewarp": self.fast_prewarp, "fast_prewarp_redo_rows": self._fast_redo_rows,
+            "fast_prewarp_check_rows": self._fpc_rows, "fast_prewarp_check_rows_differ": self._fpc_rows_differ,
+            "fast_prewarp_check_tokens_differ": self._fpc_tokens_differ,
+            "fast_gather_z": self.fast_gather_z, "fast_gather_z_check_rows": self._fzc_rows,
+            "fast_gather_z_check_threshold_disagreements": self._fzc_disagree, "fast_gather_z_check_max_abs_dz": self._fzc_max_dz,
             "tv_by_request": {str(k): {"tv_sum": v[0], "steps": v[1]} for k, v in self._tv_by_req.items()},
             "rows_masked": self._surv_rows,
             "mean_surviving_base_mass": self._surv_mass_sum / n,
             "frac_rows_rare_safe_set": self._surv_rare_rows / n,      # surviving base mass < 0.10
             "frac_rows_base_mode_masked": self._mode_masked_rows / n,
             "frac_rows_no_survivor": self._no_survivor_rows / n,      # argmin-safest fallback rate
+            "prewarp_gather": self.prewarp_gather,
+            "gather_check_rows": self._gc_rows,                        # rows compared against the full projection
+            "gather_check_mask_disagreements": self._gc_disagree,      # (row, token) threshold verdicts that differ
+            "gather_check_max_abs_dz": self._gc_max_dz,                # largest |z_gather - z_full| on the support
+            "gather_full_projection_rows": self._gather_full_rows,     # rows where k > V/H sent the gather to the full projection (2026-09-22)
             "frac_rows_q_intervened": self._q_masked_rows / n,        # THE intervention rate vs alpha
             "q_masked_tokens": self._q_masked_tokens,
+            "mode": self.mode,
+            **({} if self.mode == "filter" else {
+                "cd_beta": self.cd_beta, "args_w": self.args_w, "args_k": self.args_k,
+                "mode_mean_step_tv": (self._mode_tv_sum / self._mode_rows) if self._mode_rows else None,   # TV(mu, pi_T) per step
+                "args_frac_rows_nonmode": (self._args_nonmode_rows / self._mode_rows) if self._mode_rows else None,
+                "args_mean_candidates": (self._args_cands_sum / self._mode_rows) if self._mode_rows else None,
+            }),
+            "rollout_log": self.rollout_log or None, "rollout_requests": len(self._lr_by_req),
             **({} if self._support_mask is None else {
                 "support_mask": True, "support_min_count": self.support_min_count,
                 "support_tokens_kept": self._support_kept,

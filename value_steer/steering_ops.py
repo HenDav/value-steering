@@ -67,7 +67,7 @@ def select_vfd(
 
 
 def mask_unsafe_logits(
-    logits: torch.Tensor, score: torch.Tensor, thresholds: torch.Tensor
+    logits: torch.Tensor, score: torch.Tensor, thresholds: torch.Tensor, branch_free: bool = False
 ) -> torch.Tensor:
     """Per-vocab safety mask for the vocab Q-head (in place). `logits` [R, V] (the sampling logits,
     modified in place), `score` [R, V] (HIGHER = more unsafe; the runner passes RAW value-logits so
@@ -80,12 +80,111 @@ def mask_unsafe_logits(
     safe = score < thresholds.view(R, 1)
     logits.masked_fill_(~safe, float("-inf"))
     none_safe = ~safe.any(dim=1)
+    if branch_free:
+        # same result, no host sync (fast_prewarp): every row's safest token is computed, used only where the row has no survivor
+        safest = score.argmin(dim=1, keepdim=True)
+        onehot = torch.full_like(logits, float("-inf")).scatter_(1, safest, 0.0)
+        logits.copy_(torch.where(none_safe.view(R, 1), onehot, logits))
+        return logits
     if bool(none_safe.any()):
         rows = torch.nonzero(none_safe, as_tuple=False).squeeze(-1)
         safest = score[rows].argmin(dim=1)
         logits[rows] = float("-inf")
         logits[rows, safest] = 0.0
     return logits
+
+
+def candidate_warp(vals: torch.Tensor, idx: torch.Tensor, k: int, p: float, V: int, lse: torch.Tensor | None = None):
+    """vLLM's warp decided on a top-M candidate set. `vals` [R, M] DESCENDING temperature-scaled fp32 logits (torch.topk order),
+    `idx` their token ids, `lse` [R, 1] the full-row logsumexp of the scaled logits (needed only without top-k). Returns
+    (asc, idx_asc, keep, redo): the candidates re-sorted into vLLM's order (value ascending, ties by ascending token id -- its full sort
+    is stable), the kept flags in that order, and the rows the candidates cannot decide exactly (see fast_warp_support)."""
+    R, M = vals.shape
+    redo = torch.zeros(R, dtype=torch.bool, device=vals.device)
+    kth = vals[:, k - 1:k] if 0 < k < V else None                                   # the k-th largest logit
+    if kth is not None and M < V:
+        redo |= vals[:, M - 1] >= kth.squeeze(1)                                    # the ties at the k-th value may continue past the candidates
+    # vLLM's order: its full sort is ascending and STABLE, so tied logits sit in ascending token id and top-p cuts the lower ids of a
+    # tie group first. torch.topk orders ties arbitrarily; re-sort the candidates by (value asc, id asc) -- two stable sorts over M.
+    idx, o = torch.sort(idx, dim=1)
+    vals = vals.gather(1, o)
+    asc, o = torch.sort(vals, dim=1, stable=True)
+    idx = idx.gather(1, o)
+    keep = torch.ones_like(asc, dtype=torch.bool)
+    if kth is not None:
+        keep = asc >= kth                                                           # vLLM keeps every logit >= the k-th largest (ties included)
+    if p < 1.0:
+        if k > 0:
+            pr = asc.masked_fill(~keep, float("-inf")).softmax(dim=-1)            # vLLM: softmax over the top-k survivors only
+            rest = torch.zeros(R, 1, device=vals.device, dtype=pr.dtype)
+        else:
+            pr = (asc - lse).exp()
+            rest = (1.0 - pr.sum(dim=1, keepdim=True)).clamp_min(0.0)               # mass outside the candidates
+            redo |= rest.squeeze(1) > (1.0 - p) * (1.0 - 1e-4)                    # nucleus may extend past the top-M (margin)
+        cs = torch.cumsum(pr, dim=-1) + rest
+        rm = cs <= 1.0 - p
+        rm[:, -1] = False
+        keep = keep & ~rm
+        if k <= 0:
+            redo |= keep[:, 0]                                                      # nucleus reaches the lowest candidate: ties past it undecidable
+    return asc, idx, keep, redo
+
+
+def warp_candidates_m(V: int, k: int, m: int = 1024) -> int:
+    """candidate count for the fast warp: k + 32 spare slots for ties at the k-th value under top-k, else `m`"""
+    return min(V, k + 32 if k > 0 else m)
+
+
+def fast_warp_support(w: torch.Tensor, k: int, p: float, m: int = 1024):
+    """The deployed warp's support (temp -> top-k -> top-p) WITHOUT the full-vocabulary sort (2026-09-26, speed): vLLM's
+    `apply_top_k_top_p_pytorch` sorts all V logits per row (5.5 ms/step on Gemma's 262k vocab at 128 rows, the largest single cost
+    of the head path). The same set is computed from the top-M candidates (M = k + 32 under top-k, else `m`), with vLLM's rules:
+    top-k keeps every logit >= the k-th value (ties included); top-p takes softmax over the top-k survivors, cumsum in ASCENDING
+    order, removes positions with cumsum <= 1 - p, never the largest. Rows the candidates cannot decide exactly -- a tie at the
+    k-th value extends the top-k set past k, or (no top-k) the mass outside the top-M exceeds 1 - p so the nucleus may reach
+    beyond it -- are returned in `redo` for the caller to warp with vLLM's own function. `w` [R, V] fp32 temperature-scaled.
+    Returns (allowed [R, V] bool, redo [R] bool). tests/test_fast_warp.py checks equality with vLLM's function."""
+    R, V = w.shape
+    if (k <= 0 or k >= V) and p >= 1.0:                                            # no warp: the whole vocabulary
+        return torch.ones(R, V, dtype=torch.bool, device=w.device), torch.zeros(R, dtype=torch.bool, device=w.device)
+    M = warp_candidates_m(V, k, m)
+    vals, idx = torch.topk(w, M, dim=1, sorted=True)                               # descending
+    lse = torch.logsumexp(w, dim=-1, keepdim=True) if (k <= 0 and p < 1.0) else None
+    _, idx, keep, redo = candidate_warp(vals, idx, k, p, V, lse)
+    allowed = torch.zeros(R, V, dtype=torch.bool, device=w.device).scatter_(1, idx, keep)
+    return allowed, redo
+
+
+def score_allowed(vh: torch.Tensor, weight: torch.Tensor, allowed: torch.Tensor, scale: float = 1.0, max_bytes: int = 256 << 20, k: int | None = None) -> torch.Tensor:
+    """Per-vocab value logits z = vh @ weight.T computed ONLY on the tokens in `allowed` (the deployed sampler's support);
+    every other entry is +inf (maximally unsafe), i.e. exactly what `apply_prefilter(full_projection, allowed)` produces,
+    at O(H x |allowed|) instead of O(H x V) (Hen 2026-09-22: "use the LM head rows that correspond to the tokens surviving
+    the sampling params"). `vh` [R, H] (the head's value_hidden, in the model dtype), `weight` [V' >= V, H] (the frozen
+    unembedding, vocab padding allowed), `allowed` [R, V] bool. Rows are ragged; they are padded to the largest support in
+    the batch and the padding positions are forced +inf, so the no-survivor fallback (argmin z) stays inside `allowed`."""
+    R, V = allowed.shape
+    if k is None:                                   # the caller may pass the max support it already synced for
+        k = int(allowed.sum(dim=1).max()) if R else 0
+    z = torch.full((R, V), float("inf"), device=vh.device, dtype=torch.float32)
+    if k == 0:
+        return z
+    # MEMORY IS THE GATHER'S COST (Helios 2026-09-22, the CD canaries): the gathered rows are [R, k, H] elements, i.e. H times the full
+    # projection's [R, V] whenever k > V/H (~49 tokens for Nemotron's V=131072, H=2688) -- and vLLM's profile run masks nothing, so
+    # k = V there and R is the maximum batch: 880 x 131072 x 2688 x 2 bytes = 577 GiB. Rows are therefore processed in chunks whose
+    # gathered block stays under `max_bytes` (256 MiB), and the caller falls back to the full projection once k > V/H (see the runner).
+    H = weight.shape[1]; esz = torch.empty((), dtype=vh.dtype).element_size()
+    rows_per = max(1, int(max_bytes // max(1, k * H * esz)))
+    order = torch.topk(allowed.to(vh.dtype), k, dim=1, sorted=False).indices        # [R, k]: k allowed positions per row (padding: forbidden ones)
+    valid = allowed.gather(1, order)
+    for r0 in range(0, R, rows_per):
+        o = order[r0:r0 + rows_per]; Rc = o.shape[0]
+        w = weight.index_select(0, o.reshape(-1)).view(Rc, k, H).to(vh.dtype)
+        z_sel = torch.bmm(w, vh[r0:r0 + rows_per].unsqueeze(-1)).squeeze(-1).float()   # [Rc, k], fp32 accumulate as the GEMM does
+        if scale != 1.0:
+            z_sel = z_sel * scale
+        z[r0:r0 + rows_per] = z[r0:r0 + rows_per].scatter(1, o, z_sel.masked_fill(~valid[r0:r0 + rows_per], float("inf")))
+        del w
+    return z
 
 
 def force_eos_rows(

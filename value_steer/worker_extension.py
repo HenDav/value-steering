@@ -84,6 +84,21 @@ class ValueSteerWorkerExtension:
         d.clear()
         return out
 
+    def vs_rollout_log(self) -> dict:
+        """The vocab runner's per-request rollout log {mode, cd_beta, args_w, args_k, prewarp_*, by_request: {req_id: [sum log mu/pi_T,
+        sum step TV, steps, inf steps]}} (2026-09-22). The runner also dumps it at exit when configured with rollout_log, but an
+        engine torn down without atexit (seen on Helios, both canaries) loses it; the driver writes it through this RPC instead."""
+        r = self.model_runner
+        snap = getattr(r, "rollout_snapshot", None)
+        return {} if snap is None else snap()
+
+    def vs_logits_law(self) -> dict:
+        """What compute_logits does to lm_head(h) besides the matmul: the logits processor's scale and soft cap (Gemma), so an
+        out-of-engine re-projection (ss_condtv_score) reproduces the runner's logits and value-logits (2026-09-22)."""
+        m = self.model_runner.model; mods = dict(m.named_modules())
+        lp = getattr(m, "logits_processor", None) or next((v for n, v in mods.items() if n.endswith("logits_processor")), None)
+        return {"scale": float(getattr(lp, "scale", 1.0) or 1.0), "soft_cap": (None if lp is None or getattr(lp, "soft_cap", None) is None else float(lp.soft_cap))}
+
     def vs_unembed(self) -> torch.Tensor:
         """The model's frozen unembedding weight [V, H] (fp16 CPU) -- the projection the per-vocab
         Q-head trains against (decode_extract --dump-unembed persists it next to the cache)."""

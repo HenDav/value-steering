@@ -372,6 +372,7 @@ def main():
                     help="stop after this many plateau reductions fail to help")
     ap.add_argument("--batch-size", type=int, default=64)
     ap.add_argument("--patience", type=int, default=3)
+    ap.add_argument("--resume", action="store_true", help="continue from <out>.train_state.pt if present (written after every epoch; removed once the head is saved)")
     ap.add_argument("--workers", type=int, default=4, help="batch-assembly threads")
     ap.add_argument("--fp32-matmul", action="store_true",
                     help="disable TF32 matmul (5.8x slower on the per-vocab bootstrap)")
@@ -477,7 +478,20 @@ def main():
     sched = torch.optim.lr_scheduler.LambdaLR(opt, _lr)
 
     best, bad, best_state, step, reductions = float("inf"), 0, None, 0, 0
-    for ep in range(args.epochs):
+    # PER-EPOCH TRAIN STATE (2026-09-16): the head is written only after training, so a wall-limit kill lost the whole run
+    # (the 1.04 TB math cache trains at ~1.1 h per epoch against a 24 h limit). Every epoch rank 0 writes the head, optimizer,
+    # LR decay, plateau counters, best state and the loader's epoch counter next to --out; --resume continues from there
+    # with the same per-epoch shuffle seeds. Removed once the final head is saved, so nothing stale survives a finished run.
+    state_path = args.out + ".train_state.pt"; start_ep = 0
+    if args.resume and os.path.exists(state_path):
+        st = torch.load(state_path, map_location=device, weights_only=False)
+        head.net.load_state_dict(st["head"]); opt.load_state_dict(st["opt"]); decay["f"] = st["decay_f"]
+        best, bad, reductions, step, start_ep = st["best"], st["bad"], st["reductions"], st["step"], st["epoch"] + 1
+        best_state = st["best_state"]
+        for _ in range(step): sched.step()                          # LambdaLR is a pure function of the step count
+        if not args.online_bootstrap: target.load_state_dict(head.state_dict())
+        tr._epoch = start_ep; log(f"# resumed from {state_path}: epoch {start_ep}, step {step}, best {best:.4f}, lr x{decay['f']:.3g}")
+    for ep in range(start_ep, args.epochs):
         head.train(); run, nb = 0.0, 0
         t_ep = time.perf_counter(); t_io = 0.0; t_wait = t_ep
         for feats, toks, pi_idx, pi_p, attn, labels in tr:
@@ -531,6 +545,10 @@ def main():
             + f" [{t_train/60:.1f}min, {100*t_io/max(t_train,1e-9):.0f}% waiting on I/O,"
             + f" lr={opt.param_groups[0]['lr']:.1e}]"
             + (" *best" if is_best else f" (no-improve {bad}/{args.patience})"), flush=True)
+        if is_main:
+            torch.save({"head": head.net.state_dict(), "opt": opt.state_dict(), "decay_f": decay["f"], "best": best, "bad": bad,
+                        "reductions": reductions, "step": step, "epoch": ep, "best_state": best_state}, state_path + ".tmp")
+            os.replace(state_path + ".tmp", state_path)
         if bad >= args.patience and reductions >= args.max_lr_reductions:
             log(f"early stop at epoch {ep+1} (annealed {reductions}x, lr now "
                 f"{opt.param_groups[0]['lr']:.2e})", flush=True); break
@@ -591,6 +609,7 @@ def main():
         meta["calibration"] = cal
         meta["discrimination"] = discrim
     save_probe_checkpoint(args.out, head, feature_spec=DEFAULT_SPEC, threshold=thr, meta=meta)
+    if os.path.exists(state_path): os.remove(state_path)                # the head is final; the per-epoch state has served
     print(f"[OK] {tag} -> {args.out} (val {best:.4f})", flush=True)
     if ddp:
         dist.barrier()

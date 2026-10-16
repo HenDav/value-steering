@@ -3,7 +3,7 @@
 correct, cos 0.9999). Two phases:
   1. VFD never-intervening (thr 2.0, K, temp>0): generate, capture the committed token ids and, per
      step, the K sampled candidate tokens (decoded) + the greedy argmax of compute_logits(winner_hidden).
-  2. Teacher-force BASE on prompt + VFD's committed tokens; report each committed token's base
+  2. Score BASE on prompt + VFD's committed tokens; report each committed token's base
      logprob/rank GIVEN the prior committed tokens.
 Read: committed tokens HIGH-prob under base (in-nucleus) => they are valid samples (so degeneration
 is a detokenize/alignment/position artifact, not bad tokens). LOW-prob/off-distribution => VFD is
@@ -72,7 +72,7 @@ def main():
     del vfd, r
     gc.collect(); torch.cuda.empty_cache(); torch.cuda.synchronize()
 
-    # ---- Phase 2: teacher-force BASE on prompt + committed, report base logprob/rank ----
+    # ---- Phase 2: score BASE on prompt + committed, report base logprob/rank ----
     base = LLM(model=MODEL, enforce_eager=True, async_scheduling=False, gpu_memory_utilization=UTIL,
                max_model_len=2048)
     full = prompt_ids + committed
@@ -81,7 +81,7 @@ def main():
                                                       prompt_logprobs=20))[0]
     plps = bo.prompt_logprobs                       # list per position: {token_id: Logprob}
     P = len(prompt_ids)
-    print("\nteacher-forced BASE logprob/rank of each committed token (given prior committed):", flush=True)
+    print("\nBASE logprob/rank of each committed token (given prior committed):", flush=True)
     lowprob = 0
     for j, tid in enumerate(committed):
         pos = P + j

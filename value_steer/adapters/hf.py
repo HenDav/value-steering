@@ -33,7 +33,8 @@ def find_final_norm(model):
     is the failure this module exists to prevent.
     """
     for path in ("model.norm", "model.language_model.norm", "language_model.model.norm",
-                 "transformer.ln_f", "model.decoder.final_layer_norm"):
+                 "transformer.ln_f", "model.decoder.final_layer_norm",
+                 "model.norm_f"):                       # Nemotron-H hybrids (NemotronHModel.norm_f), the Lightning pilot 2026-09-16
         obj = model
         try:
             for part in path.split("."):
