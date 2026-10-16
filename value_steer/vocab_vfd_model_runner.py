@@ -473,6 +473,11 @@ class VocabVFDModelRunner(GPUModelRunner):
                 out = _orig(*a, **kw)
                 if isinstance(out, tuple) and len(out) == 2 and out[1] is not None:
                     return out[0], apply_actadd(out[1], _lyr.vs_actadd_coef, _lyr.vs_actadd_dir)
+                if isinstance(out, tuple) and len(out) == 2 and out[1] is None:
+                    # Gemma 4 (vLLM 0.19.1 Gemma4DecoderLayer): the layer folds both residual adds and the
+                    # per-layer input in itself, scales by layer_scalar and returns (full stream, None); the
+                    # first element IS the next layer's input, the site the fork steers.
+                    return apply_actadd(out[0], _lyr.vs_actadd_coef, _lyr.vs_actadd_dir), None
                 if isinstance(out, torch.Tensor):
                     return apply_actadd(out, _lyr.vs_actadd_coef, _lyr.vs_actadd_dir)
                 raise TypeError(f"actadd: unsupported decoder-layer output {type(out)} "
