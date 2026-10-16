@@ -43,6 +43,7 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from .steering_ops import (actadd_layer_map, apply_actadd, fill_actadd_coef, validate_actadd_cfg)
 from .steering_ops import (apply_midsteer, apply_prefilter, apply_steering, mask_unsafe_logits,
                            plan_action_dump, plan_midsteer_mask, plan_steering, seen_token_mask,
                            validate_midsteer_cfg, score_allowed)
@@ -390,12 +391,131 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._dep_mass_sum = 0.0     # surviving mass under the DEPLOYED law (prewarp arms only)
         self._dep_rows = 0
 
+        # ACTADD (steeringsafety-fork ActAdd, CUDA-graph safe; steering_ops section "ActAdd"). Config
+        # additional_config.vocab_vfd.actadd = {enabled, vectors_path, positions, factor}:
+        #   vectors_path  torch file {"layers": {fork_layer: tensor}} written by
+        #                 scripts/export_fork_direction.py from the fork's direction.pt (raw vectors);
+        #   positions     "post_instruction" (caa, dim_add) | "all" (lat);
+        #   factor        the signed coefficient the fork's applier receives (default per request).
+        # Per request (SamplingParams.extra_args): "vs_actadd_start" = first steered prompt position
+        # (the fork's first_eoi_tok, computed on the SAME prompt token ids; None = never steer this
+        # request); required for post_instruction, defaults to 0 for all. "vs_actadd_factor"
+        # overrides the factor for that request.
+        ac = cfg.get("actadd") or {}
+        self.actadd_enabled: bool = bool(ac.get("enabled", False))
+        self._aa_layers: dict = {}
+        self._aa_coef = None
+        self._aa_req_cache: dict = {}
+        self._aa_steps = self._aa_rows_seen = self._aa_rows_steered = 0
+        if self.actadd_enabled:
+            hfc = self.model_config.hf_text_config
+            n_layers = int(getattr(hfc, "num_hidden_layers"))
+            cc = vllm_config.cache_config
+            self._aa_positions, self._aa_factor = validate_actadd_cfg(
+                ac, n_layers=n_layers, midsteer_enabled=self.midsteer_enabled,
+                steer_enabled=self.steer_enabled,
+                never_mask=self._never_mask or not self.vocab_vfd_enabled,
+                enforce_eager=bool(getattr(self.model_config, "enforce_eager", False)),
+                prefix_caching=bool(getattr(cc, "enable_prefix_caching", False)),
+                compile_cache_disabled=os.environ.get("VLLM_DISABLE_COMPILE_CACHE", "0") not in ("0", "", "false"))
+            blob = torch.load(ac["vectors_path"], map_location="cpu")
+            vecs = blob["layers"] if isinstance(blob, dict) and "layers" in blob else blob
+            H = self.model_config.get_hidden_size()
+            for L, v in vecs.items():
+                if v is not None and torch.as_tensor(v).numel() != H:
+                    raise ValueError(f"actadd vector for fork layer {L} has {torch.as_tensor(v).numel()} dims, hidden is {H}")
+            self._aa_layers = {k: torch.as_tensor(v).reshape(-1)
+                               for k, v in actadd_layer_map(vecs, n_layers=n_layers).items()}
+            self._aa_vectors_path = str(ac["vectors_path"])
+            self._aa_coef = torch.zeros(self.max_num_tokens, dtype=torch.float32, device=device)
+            # pinned CPU -> persistent GPU, the same CpuGpuBuffer vLLM uses for positions: a pageable
+            # .to(non_blocking) blocks the host and kills the CPU/GPU overlap (measured ~10 % at batch 64)
+            self._aa_start_buf = self._make_buffer(self.max_num_reqs, dtype=torch.int64)
+            self._aa_factor_buf = self._make_buffer(self.max_num_reqs, dtype=torch.float32)
+
     def load_model(self, *args, **kwargs):
         super().load_model(*args, **kwargs)
         if self.vocab_vfd_enabled:
             self._install_value_filter()
         if self.midsteer_enabled:
             self._install_midsteer()
+        if self.actadd_enabled:
+            self._install_actadd()
+
+    def _decoder_layers(self):
+        """The single nn.ModuleList of decoder layers, found by search rather than a hard-coded path
+        (Qwen3: model.layers; multimodal wrappers nest it under language_model). Refuses ambiguity."""
+        n = int(self.model_config.hf_text_config.num_hidden_layers)
+        hits = [(name, m) for name, m in self.model.named_modules()
+                if isinstance(m, torch.nn.ModuleList) and name.split(".")[-1] == "layers" and len(m) == n]
+        if len(hits) != 1:
+            raise ValueError(f"actadd: expected exactly one decoder-layer list of length {n}, found "
+                             f"{[h[0] for h in hits]}")
+        return hits[0][1]
+
+    def _install_actadd(self) -> None:
+        """Shadow each steered decoder layer's forward with `orig -> add coef*d to the stream`.
+
+        The stream after a layer is (hidden + residual) for split-stream layers, so the shift goes on
+        the residual half (same reasoning as _install_midsteer); a layer that returns one tensor is
+        the stream itself. d is a registered buffer (weight-like: fixed address, so a captured graph
+        reads it), coef is the runner's persistent buffer refilled before every forward."""
+        layers = self._decoder_layers()
+        dtype = self.model_config.dtype
+        coef = self._aa_coef
+        for li, v in sorted(self._aa_layers.items()):
+            lyr = layers[li]
+            lyr.register_buffer("vs_actadd_dir", v.to(device=coef.device, dtype=dtype), persistent=False)
+            lyr.register_buffer("vs_actadd_coef", coef, persistent=False)   # SAME storage as the runner's
+            orig_fwd = lyr.forward
+
+            def actadd_forward(*a, _orig=orig_fwd, _lyr=lyr, **kw):
+                out = _orig(*a, **kw)
+                if isinstance(out, tuple) and len(out) == 2 and out[1] is not None:
+                    return out[0], apply_actadd(out[1], _lyr.vs_actadd_coef, _lyr.vs_actadd_dir)
+                if isinstance(out, torch.Tensor):
+                    return apply_actadd(out, _lyr.vs_actadd_coef, _lyr.vs_actadd_dir)
+                raise TypeError(f"actadd: unsupported decoder-layer output {type(out)} "
+                                f"(len {len(out) if isinstance(out, tuple) else '-'})")
+
+            lyr.forward = actadd_forward
+
+    def _actadd_req(self, req_id):
+        r = self._aa_req_cache.get(req_id)
+        if r is None:
+            st = self.requests[req_id]
+            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
+            if "vs_actadd_start" in ea:
+                start = ea["vs_actadd_start"]
+                start = -1 if start is None else int(start)
+            elif self._aa_positions == "all":
+                start = 0
+            else:
+                raise ValueError(f"actadd positions=post_instruction but request {req_id} carries no "
+                                 "extra_args['vs_actadd_start'] (the fork's first_eoi_tok); refusing to guess")
+            r = (start, float(ea.get("vs_actadd_factor", self._aa_factor)))
+            if len(self._aa_req_cache) > 65536:
+                self._aa_req_cache.clear()
+            self._aa_req_cache[req_id] = r
+        return r
+
+    def _preprocess(self, scheduler_output, num_input_tokens, intermediate_tensors=None):
+        out = super()._preprocess(scheduler_output, num_input_tokens, intermediate_tensors)
+        if self.actadd_enabled:
+            n = int(scheduler_output.total_num_scheduled_tokens)
+            nreq = int(self.input_batch.num_reqs)
+            st_np, f_np = self._aa_start_buf.np, self._aa_factor_buf.np
+            for k, rid in enumerate(self.input_batch.req_ids[:nreq]):
+                st_np[k], f_np[k] = self._actadd_req(rid)
+            self._aa_start_buf.copy_to_gpu(nreq)
+            self._aa_factor_buf.copy_to_gpu(nreq)
+            fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu,
+                             self._aa_start_buf.gpu[:nreq], self._aa_factor_buf.gpu[:nreq], n)
+            self._aa_steps += 1
+            self._aa_rows_seen += n
+            if os.environ.get("VS_ACTADD_COUNT", "0") not in ("0", "", "false"):
+                self._aa_rows_steered += int((self._aa_coef[:n] != 0).sum())   # syncs; debug only
+        return out
 
     def _install_midsteer(self) -> None:
         """Shadow decoder layer L's forward with one that subtracts gamma*v_unit from the RESIDUAL
@@ -1197,6 +1317,17 @@ class VocabVFDModelRunner(GPUModelRunner):
                 "midsteer_rows_steered": self._ms_rows_steered,
                 "frac_rows_midsteered": (self._ms_rows_steered / self._ms_rows_seen
                                          if self._ms_rows_seen else 0.0),
+            }),
+            **({} if not self.actadd_enabled else {
+                "actadd": True,
+                "actadd_positions": self._aa_positions,
+                "actadd_factor": self._aa_factor,
+                "actadd_vllm_layers": sorted(self._aa_layers),
+                "actadd_vectors_path": self._aa_vectors_path,
+                "actadd_steps": self._aa_steps,
+                "actadd_rows_seen": self._aa_rows_seen,
+                "actadd_rows_steered": self._aa_rows_steered,   # counted only with VS_ACTADD_COUNT=1
+                "actadd_cudagraph": not bool(getattr(self.model_config, "enforce_eager", False)),
             }),
             **({} if not self._dump_hidden_on else {
                 # Capture accounting. `dump_rows_skipped` counts partial-prefill rows whose sampled

@@ -56,6 +56,11 @@ class ValueSteerWorker(Worker):
         want_abstain = _wants(cfg, "abstain")
         want_vfd = _wants(cfg, "vfd")
         want_vocab_vfd = _wants(cfg, "vocab_vfd")
+        # A steering-only arm (vocab_vfd.enabled=False, actadd.enabled=True) still needs the vocab
+        # runner: the ActAdd install lives there.
+        _vv = cfg.get("vocab_vfd")
+        if isinstance(_vv, dict) and isinstance(_vv.get("actadd"), dict) and _vv["actadd"].get("enabled"):
+            want_vocab_vfd = True
         want_prompt_capture = _wants(cfg, "prompt_capture")
         want_advantage = _wants(cfg, "advantage")
         if sum([want_abstain, want_vfd, want_vocab_vfd, want_prompt_capture,

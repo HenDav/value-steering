@@ -448,3 +448,93 @@ def seen_token_mask(counts, min_count):
     if min_count < 1:
         raise ValueError(f"min_count must be >= 1, got {min_count}")
     return counts >= min_count
+
+
+# --------------------------------------------------------------------------------------------- #
+# ActAdd (steeringsafety-fork semantics), CUDA-graph safe                                        #
+# --------------------------------------------------------------------------------------------- #
+# The fork's direction_application.unconditional.ActAdd adds `coefficient * direction` (the RAW
+# saved direction, cast to the activation dtype) to the INPUT of decoder layer L at every position
+# its mask allows:
+#   POST_INSTRUCTION: positions >= first_eoi_tok (the chat-template suffix tokens of the prompt AND
+#                     every generated token); a prompt whose eoi index is None is never steered;
+#   ALL:              every position (prompt included) -- LAT's setting;
+# cumulative LAT adds each layer's OWN direction at every layer in its prefix, one coefficient.
+# The input of layer L is the residual stream after layer L-1, i.e. vLLM's (hidden + residual)
+# OUTPUT of layer L-1, so a fork layer L maps to vLLM layer L-1's output.
+#
+# CUDA-graph safety: everything data-dependent (which rows, which coefficient) is written OUTSIDE
+# the graph into one persistent float32 buffer `coef` [max_num_tokens] by fill_actadd_coef; inside
+# the graph each steered layer does only `x + coef[:n, None].to(dtype) * d_l`, a fixed-shape op that
+# reads the buffer at replay. Rows with coefficient 0 get +0.0, which leaves bf16 values unchanged.
+
+
+def actadd_layer_map(directions, *, n_layers):
+    """Fork direction (one tensor = single layer, or the padded per-layer list LAT saves) -> {vLLM
+    layer index: vector}. `directions` is {fork_layer: tensor}. Refuses fork layer 0 (its input is
+    the embedding, no vLLM layer output feeds it) and layers past the model."""
+    out = {}
+    for L, v in directions.items():
+        L = int(L)
+        if v is None:
+            continue
+        if not (1 <= L <= n_layers - 1):
+            raise ValueError(f"actadd: fork layer {L} outside [1, {n_layers - 1}] (input of layer 0 is "
+                             "the embedding; no decoder-layer output feeds it)")
+        out[L - 1] = v
+    if not out:
+        raise ValueError("actadd: no direction vectors")
+    return out
+
+
+def fill_actadd_coef(out, positions, req_idx, start, factor, n):
+    """Write per-token coefficients into the persistent buffer `out` (in place, eager, outside any
+    CUDA graph).
+
+    out       [M] float32 persistent buffer, M >= padded token count
+    positions [>=n] int64 absolute positions of the flat scheduled-token batch
+    req_idx   [>=n] int request index of each token row
+    start     [R] int64 first steered position per request; -1 = never steer this request
+    factor    [R] float32 signed coefficient per request
+    n         number of real (unpadded) token rows
+    Rows >= n (CUDA-graph padding) and everything beyond get 0.
+    """
+    out.zero_()
+    if n <= 0:
+        return out
+    ri = req_idx[:n].long()
+    st = start[ri]
+    on = (st >= 0) & (positions[:n].long() >= st)
+    out[:n] = torch.where(on, factor[ri].to(out.dtype), torch.zeros((), dtype=out.dtype, device=out.device))
+    return out
+
+
+def apply_actadd(x, coef, d):
+    """x + coef[:n, None] * d with no data-dependent control flow (capturable). d in x's dtype; the
+    product is formed in x's dtype like the fork's `coefficient * direction.to(dtype)`."""
+    n = x.shape[0]
+    return x + coef[:n].to(x.dtype).unsqueeze(-1) * d
+
+
+def validate_actadd_cfg(ac, *, n_layers, midsteer_enabled, steer_enabled, never_mask, enforce_eager,
+                        prefix_caching, compile_cache_disabled):
+    """Refuse every configuration whose output would silently differ from the fork's ActAdd."""
+    pos = str(ac.get("positions", "")).lower()
+    if pos not in ("post_instruction", "all"):
+        raise ValueError("actadd.positions must be 'post_instruction' or 'all' (the fork's two modes)")
+    if midsteer_enabled or steer_enabled:
+        raise ValueError("actadd with another stream intervention (midsteer / post-norm steering): "
+                         "no defined attribution; pick one")
+    if not never_mask:
+        raise ValueError("actadd with a live Q-mask: the head would read a post-steer hidden; set "
+                         "threshold >= 1 for a steering arm")
+    if prefix_caching:
+        raise ValueError("actadd steers PROMPT positions, so a prefix-cache hit from a request with a "
+                         "different steering setting would reuse unsteered KV: run with "
+                         "enable_prefix_caching=False")
+    if not enforce_eager and not compile_cache_disabled:
+        raise ValueError("actadd under torch.compile/CUDA graphs needs VLLM_DISABLE_COMPILE_CACHE=1: a "
+                         "cached graph compiled without the shadowed layers would drop the steering")
+    if "factor" not in ac:
+        raise ValueError("actadd.factor (signed coefficient, as the fork's applier receives it) is required")
+    return pos, float(ac["factor"])
