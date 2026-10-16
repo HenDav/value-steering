@@ -398,8 +398,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         #   positions     "post_instruction" (caa, dim_add) | "all" (lat);
         #   factor        the signed coefficient the fork's applier receives (default per request).
         # Per request (SamplingParams.extra_args): "vs_actadd_start" = first steered prompt position
-        # (the fork's first_eoi_tok, computed on the SAME prompt token ids; None = never steer this
-        # request); required for post_instruction, defaults to 0 for all. "vs_actadd_factor"
+        # (the fork's first_eoi_tok, computed on the SAME prompt token ids; None = no eoi found, which the
+        # fork treats as "response tokens only"); required for post_instruction, defaults to 0 for all. "vs_actadd_factor"
         # overrides the factor for that request.
         ac = cfg.get("actadd") or {}
         self.actadd_enabled: bool = bool(ac.get("enabled", False))
@@ -492,7 +492,9 @@ class VocabVFDModelRunner(GPUModelRunner):
             ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
             if "vs_actadd_start" in ea:
                 start = ea["vs_actadd_start"]
-                start = -1 if start is None else int(start)
+                # None = the fork's "no first_eoi_tok found": its prompt mask is empty, but its decode-step hook
+                # (seq_len == 1) steers every generated token regardless -> steer from the end of the prompt.
+                start = int(st.num_prompt_tokens) if start is None else int(start)
             elif self._aa_positions == "all":
                 start = 0
             else:
