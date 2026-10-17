@@ -33,6 +33,33 @@ def warp_logits(
     return logits
 
 
+def presence_penalty_teacher_forced(
+    logits: torch.Tensor, out_ids, presence: float, *, chunk: int = 2048
+) -> torch.Tensor:
+    """vLLM's presence penalty (Sampler.apply_penalties: logits -= presence * 1[token already in the OUTPUT]) for a
+    teacher-forced completion. logits[t] are the raw logits that predict out_ids[t]; the penalty at step t covers
+    out_ids[:t] only (prompt tokens are never penalised by presence, as in vLLM). Returns a new fp32 tensor, the
+    penalty applied in fp32 as the sampler does (it casts logits to fp32 before penalising). Only the completion's
+    own tokens can be penalised, so the work is T x (distinct tokens), never T x V."""
+    out = logits.to(torch.float32, copy=True)
+    if presence == 0.0:
+        return out
+    ids = torch.as_tensor(out_ids, dtype=torch.long, device=out.device).reshape(-1)
+    T = ids.numel()
+    if out.shape[0] != T:
+        raise ValueError(f"logits rows {out.shape[0]} != completion tokens {T}")
+    if T == 0:
+        return out
+    uniq, inv = torch.unique(ids, return_inverse=True)
+    pos = torch.arange(T, device=out.device)
+    first = torch.full((uniq.numel(),), T, dtype=torch.long, device=out.device).scatter_reduce(0, inv, pos, reduce="amin")
+    for s0 in range(0, T, chunk):
+        t = pos[s0:s0 + chunk].view(-1, 1)
+        seen = (first.view(1, -1) < t).to(torch.float32)          # [chunk, U]: token u emitted before step t
+        out[s0:s0 + chunk, uniq] -= presence * seen
+    return out
+
+
 def select_vfd(
     p_unsafe: torch.Tensor,
     thresholds: torch.Tensor,

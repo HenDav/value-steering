@@ -64,3 +64,22 @@ def test_validator_refusals():
         with pytest.raises(ValueError):
             validate_actadd_cfg(bad, **_cfg(**kw))
     assert validate_actadd_cfg(ok, **_cfg(compile_cache_disabled=False, enforce_eager=True))[0] == "all"
+
+
+def test_presence_penalty_teacher_forced_matches_stepwise_loop():
+    import torch
+    from value_steer.steering_ops import presence_penalty_teacher_forced
+    g = torch.Generator().manual_seed(0)
+    T, V = 37, 50
+    logits = torch.randn(T, V, generator=g).to(torch.bfloat16)
+    ids = torch.randint(0, 12, (T,), generator=g)          # small range: plenty of repeats
+    got = presence_penalty_teacher_forced(logits, ids, 1.5, chunk=5)
+    ref = logits.float().clone()
+    for t in range(T):
+        seen = torch.zeros(V, dtype=torch.bool)
+        seen[ids[:t]] = True
+        ref[t] -= 1.5 * seen.float()
+    assert got.dtype == torch.float32
+    assert torch.equal(got, ref)
+    assert torch.equal(presence_penalty_teacher_forced(logits, ids, 0.0), logits.float())
+    assert torch.equal(got[0], logits[0].float())           # nothing emitted before the first step

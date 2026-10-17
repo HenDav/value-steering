@@ -104,6 +104,17 @@ class VocabVFDModelRunner(GPUModelRunner):
         self.prewarp_temp: float = float(cfg.get("prewarp_temp", 1.0))
         self.prewarp_top_k: int = int(cfg.get("prewarp_top_k", -1))
         self.prewarp_top_p: float = float(cfg.get("prewarp_top_p", 1.0))
+        # PREWARP PENALTIES (Hen 2026-10-17, Qwen3.5 model-card law with presence_penalty 1.5): vLLM's sampler applies penalties
+        # BEFORE temperature/top-k/top-p, but this runner warps and filters inside compute_logits, i.e. before the sampler -- so a
+        # request's penalty would land AFTER the filter, a different law. With `prewarp_penalties` the runner applies the request's
+        # own penalties (its SamplingParams presence/frequency/repetition, vLLM's apply_all_penalties on the same metadata the
+        # sampler reads) first, in fp32 as the sampler does, then warps and filters; the sampler's penalty step is skipped for
+        # that step. Requests keep their penalty values so vLLM tracks output tokens (async placeholders resolved the same way).
+        self.prewarp_penalties: bool = bool(cfg.get("prewarp_penalties", False))
+        if self.prewarp_penalties and not self.prewarp:
+            raise ValueError("prewarp_penalties needs prewarp: without it the sampler applies penalties and the warp itself")
+        self._pen_applied: bool = False
+        self._pen_steps: int = 0
         # GATHERED SCORING (Hen 2026-09-22): with prewarp on, score only the LM-head rows of the deployed warp's survivors
         # (steering_ops.score_allowed) instead of projecting the full vocabulary and forcing the rest to +inf: the same mask
         # by construction, at O(H x |support|). `prewarp_gather_check` also runs the full projection and counts every
@@ -437,6 +448,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         super().load_model(*args, **kwargs)
         if self.vocab_vfd_enabled:
             self._install_value_filter()
+            if self.prewarp_penalties:
+                self._install_penalty_handoff()
         if self.midsteer_enabled:
             self._install_midsteer()
         if self.actadd_enabled:
@@ -578,15 +591,47 @@ class VocabVFDModelRunner(GPUModelRunner):
 
         lyr.forward = midsteer_forward
 
+    def _install_penalty_handoff(self) -> None:
+        """the sampler skips its penalty step on a step whose penalties the runner already applied (see prewarp_penalties)"""
+        orig_pen = self.sampler.apply_penalties
+
+        def apply_penalties(logits, sampling_metadata, output_token_ids):
+            if self._pen_applied:
+                self._pen_applied = False
+                return logits
+            return orig_pen(logits, sampling_metadata, output_token_ids)
+
+        self.sampler.apply_penalties = apply_penalties
+
+    def _apply_request_penalties(self, logits):
+        """the request's penalties, exactly as vLLM's sampler would apply them, before the runner's warp; returns fp32 logits"""
+        md = self.input_batch.sampling_metadata
+        if md.no_penalties:
+            return logits
+        self.input_batch.update_async_output_token_ids()        # what Sampler._sample does before the sampler runs
+        out = md.output_token_ids
+        if logits.shape[0] != len(out):
+            raise NotImplementedError("prewarp_penalties: logits rows != requests (speculative decoding is not supported)")
+        from vllm.v1.sample.ops.penalties import apply_all_penalties
+        logits = logits.to(torch.float32, copy=True)
+        logits = apply_all_penalties(logits, md.prompt_token_ids, md.presence_penalties, md.frequency_penalties,
+                                     md.repetition_penalties, out)
+        self._pen_applied = True
+        self._pen_steps += 1
+        return logits
+
     def _install_value_filter(self) -> None:
         orig = self.model.compute_logits   # bound method (the frozen LM head)
 
         def compute_logits(hidden_states, *a, **kw):
             logits = orig(hidden_states, *a, **kw)
+            self._pen_applied = False
             try:
                 if logits is None:                     # non-driver rank: nothing to mask
                     return logits
                 passthrough = self._never_mask and self.base_prob_floor <= 0.0
+                if self.prewarp_penalties and not passthrough:
+                    logits = self._apply_request_penalties(logits)
                 if passthrough and not self.steer_enabled:
                     return logits                      # never-mask + no floor: pure passthrough (== base)
                 # Clone BEFORE any second orig() call: vLLM may return a view into a reused output
@@ -1282,6 +1327,7 @@ class VocabVFDModelRunner(GPUModelRunner):
                 "deployed_surviving_mass": (self._dep_mass_sum / self._dep_rows) if self._dep_rows else None,
                 "deployed_coupling_tv": (1.0 - self._dep_mass_sum / self._dep_rows) if self._dep_rows else None,
                 "prewarp_top_k": self.prewarp_top_k, "prewarp_top_p": self.prewarp_top_p,
+                "prewarp_penalties": self.prewarp_penalties, "prewarp_penalty_steps": self._pen_steps,
                 "prewarp_frac_vocab_blocked": (self._prefilt_blocked /
                                                max(1, self._prefilt_rows * self.model_config.get_vocab_size())),
             }),
