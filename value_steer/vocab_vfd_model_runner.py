@@ -444,8 +444,21 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._aa_start_buf = self._make_buffer(self.max_num_reqs, dtype=torch.int64)
             self._aa_factor_buf = self._make_buffer(self.max_num_reqs, dtype=torch.float32)
 
+    # STEER CAPTURE (rebuttal 2026-10-19, Hen: option 2 steering scorer). vocab_vfd.capture = true stashes every forward's
+    # post-final-norm hidden block with the prompt-capture runner's own code, so ONE steering engine yields pi (request factor 0)
+    # and mu (request factor f) for the same teacher-forced sequence: the shared-reconstruction footing of the LoRA pass.
+    from .prompt_capture_runner import PromptCaptureModelRunner as _PC
+    _install_capture = _PC._install_capture
+    pc_take = _PC.pc_take
+    pc_stats = _PC.pc_stats
+    del _PC
+
     def load_model(self, *args, **kwargs):
         super().load_model(*args, **kwargs)
+        _cap = bool(((self.vllm_config.additional_config or {}).get("vocab_vfd", {}) or {}).get("capture", False))
+        self._pc_enabled, self._pc_last, self._pc_forwards, self._pc_installed = _cap, None, 0, False
+        if _cap:
+            self._install_capture()
         if self.vocab_vfd_enabled:
             self._install_value_filter()
             if self.prewarp_penalties:
