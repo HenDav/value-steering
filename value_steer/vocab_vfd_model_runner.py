@@ -586,18 +586,22 @@ class VocabVFDModelRunner(GPUModelRunner):
             # the estimator's own KV / Mamba state: one zero tensor per DISTINCT cache tensor (layers that share a cache -- Gemma 4's KV-shared
             # layers -- keep sharing in the copy), bound by layer name and swapped in for the estimator pass
             ctx = self.compilation_config.static_forward_context; seen = {}; est = {}
+            # ONE COPY PER UNDERLYING STORAGE (11-07): hybrid models (Gemma-4 sliding + full, Qwen3.5 linear + full, Nemotron-H Mamba +
+            # attention) give several layer groups differently-shaped views of ONE block pool; copying per (ptr, shape, stride) view
+            # allocated that pool several times over (OOM at util 0.475 on 80 GB). Each storage is copied once and every view is rebuilt
+            # on the copy with its own offset / size / stride, so the copy's sharing is exactly the original's.
             def _clone(t):
                 if isinstance(t, torch.Tensor):
-                    key = (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)
-                    if key not in seen: seen[key] = torch.zeros_like(t)
-                    return seen[key]
+                    st = t.untyped_storage(); sk = st.data_ptr()
+                    if sk not in seen: seen[sk] = torch.zeros(st.nbytes(), dtype=torch.uint8, device=t.device)
+                    return seen[sk].view(t.dtype).as_strided(t.size(), t.stride(), t.storage_offset())
                 if isinstance(t, (list, tuple)): return type(t)(_clone(u) for u in t)
                 raise TypeError(f"vas_q: unexpected kv_cache entry {type(t).__name__}")
             for name, layer in ctx.items():
                 kv = getattr(layer, "kv_cache", None)
                 if kv is None or (isinstance(kv, (list, tuple)) and len(kv) == 0): continue
                 est[name] = _clone(kv)
-            nbytes = sum(t.numel() * t.element_size() for t in seen.values())
+            nbytes = sum(b.numel() for b in seen.values())
             self._vq_kv = est; self._vq_ready = True
             print(f"[vasq] estimator cache: {len(est)} layers, {len(seen)} distinct tensors, {nbytes / 2**30:.2f} GiB", flush=True)
         return out
