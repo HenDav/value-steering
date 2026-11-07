@@ -617,6 +617,14 @@ class VocabVFDModelRunner(GPUModelRunner):
         lid = int(self._vq_req.lora_int_id)
         self._vq_swap()
         try:
+            # MoE (11-07, Nemotron-H): vLLM indexes MoE layers by a per-step counter in the forward context and expects ONE model pass per
+            # step; the estimator pass walks the same layers again, so the counter restarts at 0 (no-op for dense models)
+            from vllm.forward_context import get_forward_context as _gfc
+            try:
+                _fc = _gfc()
+                if getattr(_fc, "all_moe_layers", None) is not None: _fc.moe_layer_index = 0
+            except AssertionError:
+                pass
             self._set_active_loras((lid,) * R, (lid,) * N, {self._vq_req})
             he = super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
                                         inputs_embeds=inputs_embeds, **model_kwargs)
