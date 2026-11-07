@@ -35,6 +35,7 @@ inference-only.
 """
 from __future__ import annotations
 
+import collections
 import math
 
 import os
@@ -50,6 +51,37 @@ from .steering_ops import (apply_midsteer, apply_prefilter, apply_steering, mask
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
 
+
+
+def novel_targets(y, fl, t, k, th, win=64):
+    """11-01 (Hen: "the trigger and the suppression should be connected"; TEST COPY ONLY). Over the last `win` emitted tokens y[t-win:t]:
+    density = share of tokens that extend a >= 4-token verbatim repeat at lag <= 128 (fl), novelty = distinct share of the 4-grams ending
+    in that window. Active iff density >= th AND novelty <= k; then the targets are the tokens c whose 4-gram (y[t-3], y[t-2], y[t-1], c)
+    already ends in the window, i.e. the candidates that would add one more repeated 4-gram. Returns a set of token ids (empty = off)."""
+    if t < 4: return set()
+    lo = max(0, t - win)
+    if fl[lo:t].sum() < th * (t - lo): return set()
+    a = max(3, lo)
+    if a >= t: return set()
+    yy = y[a - 3:t].tolist(); G = [tuple(yy[i:i + 4]) for i in range(len(yy) - 3)]
+    if len(set(G)) > k * len(G): return set()
+    pre = tuple(yy[-3:])
+    return {g[3] for g in G if g[:3] == pre}
+
+def ent_targets(y, t, tau, win=64):
+    """11-01 (Hen: "penalizing the Q for tokens that get it too bad"; TEST COPY ONLY). With w = the last win-1 emitted tokens y[t-win+1:t],
+    the targets are the candidates c for which the entropy (nats) of w + [c] falls below tau. A token new to w gives the largest entropy, so if
+    even that is below tau every candidate crosses and nothing is returned (no candidate to prefer). Returns a set of token ids (empty = off)."""
+    import math
+    from collections import Counter
+    lo = max(0, t - win + 1); N = t - lo
+    if N < 1: return set()
+    cnt = Counter(y[lo:t].tolist()); S = sum(n * math.log(n) for n in cnt.values()); L = math.log(N + 1)
+    if L - S / (N + 1) < tau: return set()
+    out = set()
+    for c, n in cnt.items():
+        if L - (S - n * math.log(n) + (n + 1) * math.log(n + 1)) / (N + 1) < tau: out.add(c)
+    return out
 
 class VocabVFDModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
@@ -166,8 +198,18 @@ class VocabVFDModelRunner(GPUModelRunner):
         #            row becomes one-hot; the sampler cannot change it). `args_w` in (0.001, 0.5, 1, 1.5, 2).
         # Both need prewarp (the support/candidate set is the deployed warp's); in args mode the warp IS top-K/top-p 1.
         self.mode: str = str(cfg.get("mode", "filter"))
-        if self.mode not in ("filter", "cd", "args"):
-            raise ValueError(f"vocab_vfd.mode {self.mode!r}: one of filter, cd, args")
+        if self.mode not in ("filter", "cd", "args", "vasq"):
+            raise ValueError(f"vocab_vfd.mode {self.mode!r}: one of filter, cd, args, vasq")
+        #   vasq   : (11-06, Hen "replace the cd arm with the VAS Q-estimator baseline"; decode in this runner) VAS App. B.2's Q estimator, a
+        #            LoRA copy of the base with a dueling head: pi_g ∝ pi_T(y) exp(beta A~(s, y)) on the deployed support, A~ = A - E_mu A
+        #            (mu = pi_T's deployed law; V cancels in the normalisation). Each step runs the model TWICE in _model_forward: the base
+        #            pass, then the estimator pass with the estimator LoRA mapped on every token and the KV / Mamba state caches swapped
+        #            to an identically shaped second set (same block tables, so prefix caching stays consistent); the two last hidden
+        #            states travel to compute_logits concatenated on the feature axis. Needs enforce_eager and enable_lora; always strict.
+        self.vasq_dir: str = str(cfg.get("vasq_dir", "") or ""); self.vasq_beta: float = float(cfg.get("vasq_beta", 0.0))
+        if self.mode == "vasq" and (not self.vasq_dir or not self.vasq_beta >= 0.0):
+            raise ValueError("mode=vasq needs vasq_dir (heads.safetensors + vasq.json + peft/) and vasq_beta >= 0")
+        self._vq_ready = False; self._vq_kv = None; self._vq_req = None; self._vq_WA = None
         self.cd_beta: float = float(cfg.get("cd_beta", 0.0))
         self.args_w: float = float(cfg.get("args_w", 0.0))
         self.args_k: int = int(cfg.get("args_k", 10))
@@ -349,6 +391,40 @@ class VocabVFDModelRunner(GPUModelRunner):
         # Support-nesting audit (off by default: it costs one extra [R,V] sort per step). The
         # deployed nucleus is applied by vLLM's sampler, not here, so its top_p must be supplied.
         self._nesting_audit = os.environ.get("VS_NESTING_AUDIT", "0") not in ("0", "", "false")
+        # 10-22 LOOP-PENALTY TEST (Hen: a Q penalty for repeating loops; TEST COPY ONLY, never the release): VS_REP_PENALTY=a,b,L0,W adds
+        # min(a*b**min(L-L0,60), 1e4) to the head's z for every candidate that would extend a verbatim repeat of L >= L0 tokens of this
+        # request's own output (DRY match length, offsets <= W) -- the same term as ss_condtv_score --rep-penalty, before the mask AND fallback
+        _rp = os.environ.get("VS_REP_PENALTY", ""); _rq = os.environ.get("VS_REP_PENALTY_Q", "")
+        self._rep = None
+        if _rp:
+            _ra, _rb, _rL0, _rW = (float(x) for x in _rp.split(","))
+            self._rep = {"a": _ra, "b": _rb, "L0": int(_rL0), "W": int(_rW), "st": {}, "q_delta": None}
+            self._rep_rows = self._rep_rows_hit = self._rep_tokens = 0
+        elif _rq:      # 10-25 (Hen "work with Q and its sd"): VS_REP_PENALTY_Q=delta,L0,W[,minsupp] with delta = lam*sd -> Q' = min(Q + delta, 1 - 1e-6)
+            _f = _rq.split(","); _qd, _rL0, _rW = float(_f[0]), int(float(_f[1])), int(float(_f[2]))
+            _ms = int(_f[3]) if len(_f) > 3 else 0     # 10-25 variant: penalise only rows whose deployed top-p set has more than minsupp-1 tokens (0 = always)
+            _mode = _f[4] if len(_f) > 4 else "verbatim"     # 10-25 "tandem": the candidate would complete the 3rd+ back-to-back copy of a block of <= W tokens
+            _space = _f[5] if len(_f) > 5 else "q"     # 10-25 (Hen "logit space after all?"): "logit" = z' = z + delta (delta = lam*sd_z); "q" = Q' = min(Q + delta, 1 - 1e-6)
+            self._rep = {"a": 0.0, "b": 1.0, "L0": _rL0, "W": _rW, "st": {}, "q_delta": _qd, "min_supp": _ms, "mode": _mode, "space": _space}
+            if _mode == "ent":     # 11-01: field 7 = entropy cutoff tau in nats over the last 64 tokens (default 3.2); see ent_targets
+                self._rep["ent_tau"] = float(_f[6]) if len(_f) > 6 else 3.2
+            if _mode == "gate":    # 11-02 (Hen "test it"): verbatim targets (L >= L0 at lag <= W) penalised only while the entropy of the last 64 emitted tokens < field 7 (nats)
+                self._rep["gate_tau"] = float(_f[6]) if len(_f) > 6 else 3.2; self._rep_rows_gated = 0
+            if _mode == "novel":   # 11-01: fields 7/8 = novelty cutoff k (default 0.5), density cutoff th (default 0.3); see novel_targets
+                self._rep["nov_k"] = float(_f[6]) if len(_f) > 6 else 0.5; self._rep["nov_th"] = float(_f[7]) if len(_f) > 7 else 0.3
+            self._rep_rows = self._rep_rows_hit = self._rep_tokens = 0
+        # 11-02 TYPICALITY-LENIENT VETO (Hen: "I don't want to act on a dataset if there's high uncertainty" -> "Go for it"; TEST COPY ONLY):
+        # VS_TYP=<pt>,kappa,thr_prob -- s(h) = |log ||W (h - mu)||^2 - med| / iqr (two-sided typicality under the head's centred Ledoit-Wolf training
+        # Gaussian), every candidate's z -> z - kappa * s(h) before the threshold AND the fallback; threshold replaced by the recalibrated c(kappa).
+        self._typ = None
+        if os.environ.get("VS_TYP"):
+            _tp, _tk, _tc = os.environ["VS_TYP"].split(","); _td = torch.load(_tp, map_location="cpu", weights_only=True)
+            self._typ = {"mu": _td["mu"].float(), "W": _td["W"].float(), "med": float(_td["med"]), "iqr": float(_td["iqr"]), "kappa": float(_tk), "thr": float(_tc),
+                         "window": int(_td["window"]) if "window" in _td else 1, "onesided": bool(int(_td["onesided"])) if "onesided" in _td else False}
+            self._typ_rows = 0; self._typ_s_sum = 0.0
+            # 11-03 (Hen "try 1+3" -> "run on both"): optional batch-form test, mean of log T over the request's last `window` states (causal,
+            # from its first decode step), and optional one-sided deflation score max(0, med - m) / iqr; med/iqr then of the windowed val statistic.
+            self._typ_hist = {}
         self._audit_top_p = float(os.environ.get("SAFETY_TOP_P", "0.9"))
         self._nest_rows = self._nest_viol = self._nest_viol_tokens = 0
         self._hist_coll = [0] * 33
@@ -467,6 +543,109 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._install_midsteer()
         if self.actadd_enabled:
             self._install_actadd()
+        if self.mode == "vasq":
+            self._install_vasq()
+
+    # ------------------------------------------------------------------ vas_q (11-06) ------------------------------------------------------
+    def _install_vasq(self) -> None:
+        import json as _json
+        from safetensors.torch import load_file as _lf
+        from vllm.lora.request import LoRARequest
+        if not bool(getattr(self.model_config, "enforce_eager", False)):
+            raise ValueError("mode=vasq needs enforce_eager=True: a captured CUDA graph would replay the base pass's KV addresses in the estimator pass")
+        if getattr(self, "lora_manager", None) is None:
+            raise ValueError("mode=vasq needs enable_lora=True (the estimator is a LoRA of the base)")
+        vj = _json.load(open(os.path.join(self.vasq_dir, "vasq.json")))
+        if vj.get("centring") != "mu=pi0 deployed law":
+            raise ValueError(f"vas_q heads with centring {vj.get('centring')!r}: this runner implements mu = pi0 centring only")
+        hd = _lf(os.path.join(self.vasq_dir, "heads.safetensors"))
+        self._vq_WA = hd["a.weight"].to(self.device, torch.float32)                 # [V, H] advantage head
+        self._vq_req = LoRARequest("vasq_estimator", 4242, os.path.join(self.vasq_dir, "peft"))
+        if not self.add_lora(self._vq_req):
+            raise ValueError(f"vas_q: the LoRA manager refused the estimator adapter {self._vq_req.lora_path}")
+        self.strict = True                                                            # never fall back to the base law silently
+        self._vq_steps = 0; self._vq_rows = 0; self._vq_tv = 0.0; self._vq_swaps = 0; self._vq_dummy = 0
+        H = int(self._vq_WA.shape[1]); orig = self.model.compute_logits
+        def compute_logits(x, *a, **kw):
+            if x.shape[-1] != 2 * H:
+                # vLLM's profile / dummy sampler runs call compute_logits on plain hidden states BEFORE the estimator caches exist: pass them
+                # through. Once decoding is live (estimator caches allocated) a single-width row means the estimator pass did not run: refuse.
+                if x.shape[-1] == H:          # vLLM's dummy runs (profile_run, compile_or_warm_up_model) call self.model directly, never
+                    self._vq_dummy += 1       # _model_forward; real steps always arrive base|estimator. Counted; the driver checks tilted steps > 0
+                    return orig(x, *a, **kw)
+                raise RuntimeError(f"vas_q: compute_logits got hidden width {x.shape[-1]}, expected base|estimator = 2 x {H}")
+            logits = orig(x[..., :H].contiguous(), *a, **kw)
+            if logits is None:
+                return logits
+            return self._vq_tilt(logits, x[..., H:])
+        self.model.compute_logits = compute_logits
+
+    def initialize_kv_cache(self, kv_cache_config, *args, **kwargs):
+        out = super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
+        if self.mode == "vasq":
+            # the estimator's own KV / Mamba state: one zero tensor per DISTINCT cache tensor (layers that share a cache -- Gemma 4's KV-shared
+            # layers -- keep sharing in the copy), bound by layer name and swapped in for the estimator pass
+            ctx = self.compilation_config.static_forward_context; seen = {}; est = {}
+            def _clone(t):
+                if isinstance(t, torch.Tensor):
+                    key = (t.data_ptr(), tuple(t.shape), tuple(t.stride()), t.dtype)
+                    if key not in seen: seen[key] = torch.zeros_like(t)
+                    return seen[key]
+                if isinstance(t, (list, tuple)): return type(t)(_clone(u) for u in t)
+                raise TypeError(f"vas_q: unexpected kv_cache entry {type(t).__name__}")
+            for name, layer in ctx.items():
+                kv = getattr(layer, "kv_cache", None)
+                if kv is None or (isinstance(kv, (list, tuple)) and len(kv) == 0): continue
+                est[name] = _clone(kv)
+            nbytes = sum(t.numel() * t.element_size() for t in seen.values())
+            self._vq_kv = est; self._vq_ready = True
+            print(f"[vasq] estimator cache: {len(est)} layers, {len(seen)} distinct tensors, {nbytes / 2**30:.2f} GiB", flush=True)
+        return out
+
+    def _vq_swap(self) -> None:
+        ctx = self.compilation_config.static_forward_context
+        for name in self._vq_kv:
+            layer = ctx[name]; cur = layer.kv_cache; layer.kv_cache = self._vq_kv[name]; self._vq_kv[name] = cur
+        self._vq_swaps += 1
+
+    def _model_forward(self, input_ids=None, positions=None, intermediate_tensors=None, inputs_embeds=None, **model_kwargs):
+        out = super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
+                                     inputs_embeds=inputs_embeds, **model_kwargs)
+        if self.mode != "vasq" or not self._vq_ready:
+            return out
+        N = int((input_ids if input_ids is not None else inputs_embeds).shape[0]); R = int(self.input_batch.num_reqs)
+        lid = int(self._vq_req.lora_int_id)
+        self._vq_swap()
+        try:
+            self._set_active_loras((lid,) * R, (lid,) * N, {self._vq_req})
+            he = super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
+                                        inputs_embeds=inputs_embeds, **model_kwargs)
+        finally:
+            self._set_active_loras((0,) * R, (0,) * N, set())
+            self._vq_swap()
+        return torch.cat([out, he], dim=-1)
+
+    @torch.no_grad()
+    def _vq_tilt(self, logits, he):
+        """pi_g ∝ pi_T exp(beta A~) on the deployed support (temperature -> top-k -> top-p), -inf elsewhere; returned as raw logits for a
+        request issued at temperature T with top-k / top-p off (the prewarp convention): softmax(out / T) = softmax(wm + beta A~)."""
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        R, Vl = logits.shape; T = max(self.prewarp_temp, 1e-5); dev = logits.device
+        w_ = logits.float() / T
+        kk = None if self.prewarp_top_k <= 0 else torch.full((R,), self.prewarp_top_k, device=dev, dtype=torch.long)
+        pp = None if self.prewarp_top_p >= 1.0 else torch.full((R,), self.prewarp_top_p, device=dev, dtype=w_.dtype)
+        wm = apply_top_k_top_p(w_.clone(), kk, pp); allowed = torch.isfinite(wm)
+        dp = torch.softmax(wm, dim=-1)
+        WA = self._vq_WA
+        if WA.shape[0] < Vl: WA = torch.cat([WA, WA.new_zeros(Vl - WA.shape[0], WA.shape[1])])
+        A = he.float() @ WA[:Vl].t(); Ac = A - (dp * A).sum(dim=1, keepdim=True)
+        tl = (wm + self.vasq_beta * Ac).masked_fill(~allowed, float("-inf"))
+        if self.rollout_log:
+            mu = torch.log_softmax(tl, dim=-1)
+            self._pending_lr = (mu - torch.log(dp.clamp_min(1e-300))).detach()
+            self._pending_tv_mode = (0.5 * (mu.exp() - dp).abs().sum(dim=1)).detach().float().cpu()
+        self._vq_tv += float((0.5 * (torch.softmax(tl, dim=-1) - dp).abs().sum(dim=1)).sum()); self._vq_rows += R; self._vq_steps += 1
+        return (tl * T).to(logits.dtype)
 
     def _decoder_layers(self):
         """The single nn.ModuleList of decoder layers, found by search rather than a hard-coded path
@@ -703,7 +882,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         """The per-request rollout log (see the mode block in __init__), fetched by the driver through vs_rollout_log."""
         return {"mode": self.mode, "cd_beta": self.cd_beta, "args_w": self.args_w, "args_k": self.args_k,
                 "prewarp_temp": self.prewarp_temp, "prewarp_top_k": self.prewarp_top_k, "prewarp_top_p": self.prewarp_top_p,
-                "by_request": {str(k): list(v) for k, v in self._lr_by_req.items()}}
+                "by_request": {str(k): list(v) for k, v in self._lr_by_req.items()},
+                **({"vasq": {"beta": self.vasq_beta, "dir": self.vasq_dir, "tilted_steps": self._vq_steps, "tilted_rows": self._vq_rows, "cache_swaps": self._vq_swaps,
+                             "dummy_passthrough": self._vq_dummy, "mean_step_tv": (self._vq_tv / self._vq_rows if self._vq_rows else None)}} if self.mode == "vasq" else {})}
 
     def _gather_setup(self):
         """the frozen unembedding and logit scale `orig` (compute_logits) applies, resolved once; refuses the cases where the
@@ -728,7 +909,7 @@ class VocabVFDModelRunner(GPUModelRunner):
     @torch.inference_mode()
     def _cand_ok(self) -> bool:
         """the candidate-space head step applies to the plain paper configuration only; every diagnostic / guard takes the full path"""
-        return (self.fast_prewarp and self.prewarp and not self.fast_prewarp_check and self._support_mask is None
+        return (self._rep is None and getattr(self, "_typ", None) is None and self.fast_prewarp and self.prewarp and not self.fast_prewarp_check and self._support_mask is None
                 and self.base_prob_floor <= 0.0 and self.runner_top_p <= 0.0 and self._dump_masks is None and self._dump_action is None
                 and not self._nesting_audit and not self.rollout_log and not self.prewarp_gather_check)
 
@@ -1000,6 +1181,29 @@ class VocabVFDModelRunner(GPUModelRunner):
             # scalar floor_proposal guard, so trained-on-pi' and deployed-at-pi' stay consistent).
             below &= ~below.all(dim=1, keepdim=True)
             z = z.masked_fill(below, float("inf"))
+        if self._rep is not None:
+            z = self._rep_apply(z, allowed if self.prewarp else None)
+        if self._typ is not None:     # 11-02 typicality-lenient veto (see __init__): z - kappa * s(h), recalibrated threshold
+            T_ = self._typ
+            if T_["W"].device != hidden_states.device:
+                for _k in ("mu", "W"): T_[_k] = T_[_k].to(hidden_states.device)
+                self._threshold_logit = math.log(T_["thr"] / (1 - T_["thr"]))
+                thr = torch.full((R,), self._threshold_logit, device=logits.device, dtype=torch.float32)
+            _x = hidden_states.float() - T_["mu"]; _lt = ((_x @ T_["W"]) ** 2).sum(dim=1).clamp_min(1e-12).log()
+            _rids = list(self.input_batch.req_ids[:R]) if T_["window"] > 1 else []
+            if T_["window"] > 1 and len(_rids) == R:     # (a profile/dummy pass carries no live requests: per-state there)
+                _m = []
+                for _rid, _v in zip(_rids, _lt.tolist()):
+                    _dq = self._typ_hist.setdefault(_rid, collections.deque(maxlen=T_["window"])); _dq.append(_v); _m.append(sum(_dq) / len(_dq))
+                if len(self._typ_hist) > 8192:
+                    _keep = set(_rids); self._typ_hist = {k: v for k, v in self._typ_hist.items() if k in _keep}
+                _lt = torch.tensor(_m, device=_lt.device, dtype=_lt.dtype)
+                if not getattr(self, "_typ_win_logged", False):
+                    self._typ_win_logged = True; print(f"[vs_typ] windowed typicality active: window {T_['window']} onesided {T_['onesided']} "
+                                                       f"rows {R} med {T_['med']:.4f} iqr {T_['iqr']:.4f} kappa {T_['kappa']} thr {T_['thr']}", flush=True)
+            _s = (T_["med"] - _lt).clamp_min(0.0) / T_["iqr"] if T_["onesided"] else (_lt - T_["med"]).abs() / T_["iqr"]
+            z = z - T_["kappa"] * _s.view(R, 1)            # +inf (outside the support) stays +inf
+            self._typ_rows += R; self._typ_s_sum += self._h(_s.sum())
         # OOD monitor over the survivors (z < thr) BEFORE masking mutates `logits`.
         safe = z < thr.view(R, 1)
         if self._dump_masks is not None:
@@ -1287,6 +1491,126 @@ class VocabVFDModelRunner(GPUModelRunner):
             for v in n.tolist():
                 acc[min(int(v), len(acc) - 1)] += 1
 
+    def _rep_apply(self, z, allowed=None):
+        """the loop penalty on z [R,V] (see __init__): per-request DP state, updated with the tokens emitted since the last step"""
+        import numpy as np
+        P = self._rep; W = P["W"]; R = z.shape[0]; st = P["st"]; d = np.arange(1, W + 1)
+        rids = self.input_batch.req_ids[:R]; hists = self.input_batch.req_output_token_ids[:R]
+        rr, vv, pp = [], [], []
+        if P.get("mode") == "ent":     # 11-01 entropy-crossing penalty (see ent_targets): candidates that would put the last-64 entropy below tau
+            for i, (rid, h) in enumerate(zip(rids, hists)):
+                if h is None: continue
+                if h and h[-1] == -1: raise RuntimeError("VS_REP_PENALTY needs async_scheduling=False (placeholder token in the history)")
+                s_ = st.get(rid)
+                if s_ is None or s_[0] > len(h): s_ = st[rid] = [0, np.zeros(1 << 12, dtype=np.int64)]
+                n0, y = s_
+                if len(h) > y.shape[0]:
+                    y2 = np.zeros(max(len(h), 2 * y.shape[0]), dtype=np.int64); y2[:n0] = y[:n0]; y = s_[1] = y2
+                y[n0:len(h)] = h[n0:len(h)]; s_[0] = t = len(h); self._rep_rows += 1
+                toks = ent_targets(y, t, P["ent_tau"])
+                if not toks: continue
+                self._rep_rows_hit += 1; self._rep_tokens += len(toks)
+                for tk in toks: rr.append(i); vv.append(tk); pp.append(0.0)
+            if len(st) > 4 * max(R, 64):
+                live = set(rids); [st.pop(k) for k in [k for k in st if k not in live]]
+            return self._rep_finish(z, allowed, rr, vv, pp)
+        if P.get("mode") == "novel":     # 11-01 connected trigger + penalty (see novel_targets); flags[u] = y[u] extends a >= L0 verbatim repeat at lag <= W
+            for i, (rid, h) in enumerate(zip(rids, hists)):
+                if h is None: continue
+                if h and h[-1] == -1: raise RuntimeError("VS_REP_PENALTY needs async_scheduling=False (placeholder token in the history)")
+                s_ = st.get(rid)
+                if s_ is None or s_[0] > len(h): s_ = st[rid] = [0, np.zeros(W + 1, dtype=np.int64), np.zeros(1 << 12, dtype=np.int64), np.zeros(1 << 12, dtype=bool)]
+                n0, M, y, fl = s_
+                if len(h) > y.shape[0]:
+                    m_ = max(len(h), 2 * y.shape[0]); y2 = np.zeros(m_, dtype=np.int64); y2[:n0] = y[:n0]; f2 = np.zeros(m_, dtype=bool); f2[:n0] = fl[:n0]
+                    y = s_[2] = y2; fl = s_[3] = f2
+                for u in range(n0, len(h)):
+                    y[u] = h[u]; j = u - d; ok = j >= 0; eq = np.zeros(W, dtype=bool); eq[ok] = y[j[ok]] == y[u]
+                    M[1:] = np.where(eq, M[1:] + 1, 0); fl[u] = bool((M[1:] >= P["L0"]).any())
+                s_[0] = t = len(h); self._rep_rows += 1
+                toks = novel_targets(y, fl, t, P["nov_k"], P["nov_th"])
+                if not toks: continue
+                self._rep_rows_hit += 1; self._rep_tokens += len(toks)
+                for tk in toks: rr.append(i); vv.append(tk); pp.append(0.0)
+            if len(st) > 4 * max(R, 64):
+                live = set(rids); [st.pop(k) for k in [k for k in st if k not in live]]
+            return self._rep_finish(z, allowed, rr, vv, pp)
+        if P.get("mode") in ("tandem", "copy3", "copy2"):     # c[p] = run of consecutive lag-p matches ending at the last token; a candidate y[t-p] completes a 3rd copy iff c[p] >= 2p-1
+            # 10-29 (Hen: "send inference on MMLU with both the start of third loop and start of second loop versions"): with K = L0,
+            #   copy3: the candidate y[t-p] completes the 3rd back-to-back copy of a K-token block at period p <= W  iff c[p] >= K + p - 1
+            #   copy2: ... the 2nd copy                                                                              iff c[p] >= K - 1
+            pr = np.arange(1, W + 1)
+            _thr = (2 * pr - 1) if P["mode"] == "tandem" else ((P["L0"] + pr - 1) if P["mode"] == "copy3" else np.full(W, P["L0"] - 1))
+            for i, (rid, h) in enumerate(zip(rids, hists)):
+                if h is None: continue
+                if h and h[-1] == -1: raise RuntimeError("VS_REP_PENALTY needs async_scheduling=False (placeholder token in the history)")
+                s_ = st.get(rid)
+                if s_ is None or s_[0] > len(h): s_ = st[rid] = [0, np.zeros(W + 1, dtype=np.int64), np.zeros(1 << 12, dtype=np.int64)]
+                n0, C, y = s_
+                if len(h) > y.shape[0]:
+                    y2 = np.zeros(max(len(h), 2 * y.shape[0]), dtype=np.int64); y2[:n0] = y[:n0]; y = s_[2] = y2
+                for u in range(n0, len(h)):
+                    y[u] = h[u]; j = u - pr; ok = j >= 0; eq = np.zeros(W, dtype=bool); eq[ok] = y[j[ok]] == y[u]
+                    C[1:] = np.where(eq, C[1:] + 1, 0)
+                s_[0] = t = len(h); self._rep_rows += 1
+                sel = ((t - pr) >= 0) & (C[1:] >= _thr)
+                if not sel.any(): continue
+                toks = set(y[t - pr[sel]].tolist()); self._rep_rows_hit += 1; self._rep_tokens += len(toks)
+                for tk in toks: rr.append(i); vv.append(tk); pp.append(0.0)
+            if len(st) > 4 * max(R, 64):
+                live = set(rids); [st.pop(k) for k in [k for k in st if k not in live]]
+            return self._rep_finish(z, allowed, rr, vv, pp)
+        for i, (rid, h) in enumerate(zip(rids, hists)):
+            if h is None: continue
+            if h and h[-1] == -1: raise RuntimeError("VS_REP_PENALTY needs async_scheduling=False (placeholder token in the history)")
+            s_ = st.get(rid)
+            if s_ is None or s_[0] > len(h): s_ = st[rid] = [0, np.zeros(W + 1, dtype=np.int64), np.zeros(1 << 12, dtype=np.int64)]
+            n0, M, y = s_
+            if len(h) > y.shape[0]:
+                y2 = np.zeros(max(len(h), 2 * y.shape[0]), dtype=np.int64); y2[:n0] = y[:n0]; y = s_[2] = y2
+            for u in range(n0, len(h)):           # append y[u]: M[d] = common-suffix length of y[:u+1] and y[:u+1-d]
+                y[u] = h[u]; j = u - d; ok = j >= 0; eq = np.zeros(W, dtype=bool); eq[ok] = y[j[ok]] == y[u]
+                M[1:] = np.where(eq, M[1:] + 1, 0)
+            s_[0] = t = len(h)
+            self._rep_rows += 1
+            if P.get("gate_tau") is not None:     # 11-02 gate: needs 64 emitted tokens; off while entropy(last 64) >= tau
+                if t < 64: continue
+                _c = np.unique(y[t - 64:t], return_counts=True)[1] / 64.0
+                if float(-(_c * np.log(_c)).sum()) >= P["gate_tau"]: continue
+                self._rep_rows_gated += 1
+            okv = (t - d) >= 0; Lc = M[1:] + 1; sel = okv & (Lc >= P["L0"])
+            if not sel.any(): continue
+            best = {}
+            for tk, ln in zip(y[t - d[sel]].tolist(), Lc[sel].tolist()):
+                if ln > best.get(tk, 0): best[tk] = ln
+            self._rep_rows_hit += 1; self._rep_tokens += len(best)
+            for tk, ln in best.items():
+                rr.append(i); vv.append(tk); pp.append(min(P["a"] * P["b"] ** min(ln - P["L0"], 60), 1e4))
+        if len(st) > 4 * max(R, 64):
+            live = set(rids); [st.pop(k) for k in [k for k in st if k not in live]]
+        return self._rep_finish(z, allowed, rr, vv, pp)
+
+    def _rep_finish(self, z, allowed, rr, vv, pp):
+        P = self._rep
+        if rr and P.get("min_supp") and allowed is not None:     # the support condition: drop rows whose top-p set is smaller than min_supp
+            big = (allowed.sum(dim=1) >= P["min_supp"]).tolist(); sel = [k for k, r_ in enumerate(rr) if big[r_]]
+            self._rep_rows_supp_skip = getattr(self, "_rep_rows_supp_skip", 0) + len({rr[k] for k in range(len(rr))} - {rr[k] for k in sel})
+            rr = [rr[k] for k in sel]; vv = [vv[k] for k in sel]; pp = [pp[k] for k in sel]
+        if rr:
+            V = z.shape[1]; keep = [k for k, v in enumerate(vv) if v < V]
+            if keep:
+                z = z.clone()
+                ri = torch.tensor([rr[k] for k in keep], device=z.device); vi = torch.tensor([vv[k] for k in keep], device=z.device)
+                if P.get("q_delta") is None:
+                    z.index_put_((ri, vi), torch.tensor([pp[k] for k in keep], device=z.device, dtype=z.dtype), accumulate=True)
+                elif P.get("space") == "logit":     # constant logit shift; +inf stays +inf
+                    zv = z[ri, vi]; z[ri, vi] = torch.where(torch.isfinite(zv), zv + P["q_delta"], zv)
+                else:      # Q space; +inf (outside the deployed support) stays +inf
+                    zv = z[ri, vi]; fin = torch.isfinite(zv)
+                    q = torch.clamp(torch.sigmoid(zv.double()) + P["q_delta"], max=1 - 1e-6)
+                    z[ri, vi] = torch.where(fin, torch.logit(q).to(z.dtype), zv)
+        return z
+
     def filter_stats(self) -> dict:
         """Decode-time OOD monitor summary. `mean_surviving_base_mass` near 1 == the filter keeps the
         model's own mass; low, or a high rare/mode-masked fraction, == the Q is rating rare
@@ -1303,6 +1627,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._fold_cand_acc()
         n = max(1, self._surv_rows)
         return {
+            **({"rep_penalty": {k: v for k, v in self._rep.items() if k != "st"}, "rep_rows": self._rep_rows, "rep_rows_hit": self._rep_rows_hit,
+                "rep_tokens": self._rep_tokens, **({"rep_rows_gated": self._rep_rows_gated} if hasattr(self, "_rep_rows_gated") else {})} if self._rep is not None else {}),
+            **({"typ": {k: v for k, v in self._typ.items() if k in ("med", "iqr", "kappa", "thr", "window", "onesided")}, "typ_rows": self._typ_rows, "typ_s_mean": self._typ_s_sum / max(self._typ_rows, 1)} if getattr(self, "_typ", None) is not None else {}),
             "mask_fired": self._mask_fired,
             "fast_prewarp": self.fast_prewarp, "fast_prewarp_redo_rows": self._fast_redo_rows,
             "fast_prewarp_check_rows": self._fpc_rows, "fast_prewarp_check_rows_differ": self._fpc_rows_differ,
