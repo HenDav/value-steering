@@ -1,0 +1,169 @@
+"""CPU checks of value_steer.coupled (Hen 2026-11-10): the counter noise, the exactness of the sampler, and the trunk's per-alpha
+decisions against the filter's own run under the same noise."""
+import math
+
+import torch
+
+from value_steer import coupled as C
+
+
+def _keys(n, seed0=7, pos0=0):
+    return C.row_keys(torch.arange(n, dtype=torch.long) + seed0, torch.full((n,), pos0, dtype=torch.long))
+
+
+def test_uniforms_range_and_moments():
+    k = _keys(256)
+    u = C.uniforms(k, torch.arange(4096, dtype=torch.long).expand(256, -1))
+    assert float(u.min()) > 0.0 and float(u.max()) < 1.0
+    assert abs(float(u.mean()) - 0.5) < 2e-3
+    assert abs(float(u.var()) - 1 / 12) < 2e-3
+
+
+def test_noise_depends_only_on_seed_pos_token():
+    tok = torch.tensor([[5, 9, 11]])
+    a = C.uniforms(C.row_keys(torch.tensor([123]), torch.tensor([40])), tok)
+    b = C.uniforms(C.row_keys(torch.tensor([123]), torch.tensor([40])), tok[:, [2, 0, 1]])
+    assert torch.equal(a[0, [2, 0, 1]], b[0])                      # order of the candidate list does not matter
+    c = C.uniforms(C.row_keys(torch.tensor([123]), torch.tensor([41])), tok)
+    d = C.uniforms(C.row_keys(torch.tensor([124]), torch.tensor([40])), tok)
+    assert not torch.equal(a, c) and not torch.equal(a, d)
+
+
+def test_independence_across_tokens_positions_seeds():
+    n = 20000
+    seeds = torch.arange(n, dtype=torch.long)
+    u0 = C.uniforms(C.row_keys(seeds, torch.zeros(n, dtype=torch.long)), torch.tensor([[3]]).expand(n, 1))[:, 0]
+    for other in (C.uniforms(C.row_keys(seeds, torch.ones(n, dtype=torch.long)), torch.tensor([[3]]).expand(n, 1))[:, 0],
+                  C.uniforms(C.row_keys(seeds, torch.zeros(n, dtype=torch.long)), torch.tensor([[4]]).expand(n, 1))[:, 0],
+                  C.uniforms(C.row_keys(seeds + 1, torch.zeros(n, dtype=torch.long)), torch.tensor([[3]]).expand(n, 1))[:, 0]):
+        r = float(torch.corrcoef(torch.stack([u0, other]))[0, 1])
+        assert abs(r) < 0.03, r
+
+
+def test_gumbel_max_samples_softmax():
+    torch.manual_seed(0)
+    V, n = 12, 200000
+    logits = torch.randn(V) * 1.5
+    p = torch.softmax(logits, 0)
+    ids = torch.arange(V, dtype=torch.long).expand(n, V)
+    keys = C.row_keys(torch.arange(n, dtype=torch.long), torch.full((n,), 17, dtype=torch.long))
+    tok = C.argmax_min_id(logits.expand(n, V) + C.gumbel(keys, ids), ids)
+    f = torch.bincount(tok, minlength=V).double() / n
+    chi2 = float((((f - p.double()) ** 2) / p.double()).sum() * n)
+    assert chi2 < 40, chi2                                            # df = 11; 40 is p ~ 3e-5
+
+
+def test_sample_full_matches_candidate_path():
+    torch.manual_seed(1)
+    R, V = 64, 500
+    logits = torch.randn(R, V)
+    keep_n = 30
+    top = logits.topk(keep_n, dim=1).indices
+    masked = torch.full_like(logits, float("-inf")).scatter(1, top, logits.gather(1, top))
+    keys = _keys(R, pos0=3)
+    full = C.sample_full(masked, keys)
+    idx = top[:, torch.randperm(keep_n)]                              # any candidate order
+    col = C.argmax_min_id(masked.gather(1, idx) + C.gumbel(keys, idx), idx)
+    assert torch.equal(idx.gather(1, col[:, None]).squeeze(1), full)
+
+
+def _case(R=256, M=24, seed=2):
+    g = torch.Generator().manual_seed(seed)
+    idx = torch.stack([torch.randperm(1000, generator=g)[:M] for _ in range(R)])
+    raw = torch.randn(R, M, generator=g) * 2
+    keep = torch.rand(R, M, generator=g) < 0.8
+    keep[:, 0] = True
+    zc = (torch.randn(R, M, generator=g) * 1.5).masked_fill(~keep, float("inf"))
+    return idx, keep, zc, raw
+
+
+def _filter_final(raw, keep, zc, thr_logit, T, idx):
+    """the runner's filter output at the candidates, divided by T as vLLM's sampler does (mode filter)"""
+    safe = zc < thr_logit
+    none = ~safe.any(1, keepdim=True)
+    big = torch.iinfo(torch.long).max
+    zmin = zc.min(1, keepdim=True).values
+    first = torch.where(keep & (zc == zmin), idx, torch.full_like(idx, big)).min(1, keepdim=True).values
+    fb = idx == first
+    ninf = torch.full_like(raw, float("-inf"))
+    newc = torch.where(safe, raw, ninf)
+    newc = torch.where(none, torch.where(fb, torch.zeros_like(raw), ninf), newc)
+    return newc / T, none.squeeze(1)
+
+
+def test_trunk_decisions_equal_the_filters_own_sample():
+    idx, keep, zc, raw = _case()
+    R, M = idx.shape
+    T = 0.7
+    alphas = [0.05, 0.25, 0.45, 0.65, 0.85]
+    thr = [math.log(a / (1 - a)) for a in alphas]
+    keys = _keys(R, pos0=11)
+    g = C.gumbel(keys, idx)
+    st = C.CoupledState("cpu", thr)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(R)])
+    valid = torch.ones(R, dtype=torch.bool)
+    base_final = torch.where(keep, raw / T, torch.full_like(raw, float("-inf")))
+    y_col = C.trunk_step(st, slots, valid, torch.zeros(R, dtype=torch.long), idx, keep, zc, raw, T, base_final, g)
+    for a, t in enumerate(thr):
+        fin, _ = _filter_final(raw, keep, zc, t, T, idx)
+        own = C.argmax_min_id(fin + g, idx)                           # what QFD's own run samples under the same noise
+        forked = ~st.coupled[slots, a]
+        assert torch.equal(forked, own != y_col)
+        assert torch.equal(st.fork_tok[slots, a][forked], idx.gather(1, own[:, None]).squeeze(1)[forked])
+        # a filter keeps base's token iff that token survives (or is the forced fallback)
+        safe = zc < t
+        surv_y = safe.gather(1, y_col[:, None]).squeeze(1)
+        nosurv = ~safe.any(1)
+        expect_same = torch.where(nosurv, own == y_col, surv_y)
+        assert torch.equal(~forked, expect_same)
+        # log mu - log pi at base's token: -log Z when kept with survivors, -log pi(y) under the fallback
+        lp = torch.log_softmax(base_final, 1).gather(1, y_col[:, None]).squeeze(1).double()
+        logZ = torch.logsumexp(torch.where(safe, torch.log_softmax(base_final, 1), torch.full_like(raw, float("-inf"))), 1).double()
+        kept = ~forked
+        want = torch.where(nosurv, -lp, -logZ)
+        got = st.lmu[slots, a] - st.lpi[slots]
+        assert torch.allclose(got[kept & ~nosurv], want[kept & ~nosurv], atol=1e-5)
+    # one more step: forked alphas stay forked and stop accumulating
+    before = st.lmu[slots].clone(); fk = ~st.coupled[slots]
+    C.trunk_step(st, slots, valid, torch.ones(R, dtype=torch.long), idx, keep, zc, raw, T, base_final, C.gumbel(_keys(R, pos0=12), idx))
+    assert torch.equal(st.lmu[slots][fk], before[fk])
+    assert bool((st.fork_gen[slots][fk] == 0).all())
+
+
+def test_invalid_rows_do_not_touch_state():
+    idx, keep, zc, raw = _case(R=8)
+    st = C.CoupledState("cpu", [0.0])
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(8)])
+    base_final = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
+    C.trunk_step(st, slots, torch.zeros(8, dtype=torch.bool), torch.zeros(8, dtype=torch.long), idx, keep, zc, raw, 1.0, base_final,
+                 C.gumbel(_keys(8), idx))
+    assert bool(st.coupled[slots].all()) and float(st.lpi[slots].abs().sum()) == 0.0 and int(st.nsteps[slots].sum()) == 0
+
+
+def test_dump_and_reset():
+    st = C.CoupledState("cpu", [0.0, 1.0])
+    for i in range(1500):                                             # forces one growth
+        st.slot(f"q{i}")
+    d = st.dump()
+    assert len(d) == 1500 and d["q0"]["alpha"][1]["forked"] is False and st.slot_of == {}
+
+
+def test_prev_is_the_state_before_the_latest_step_and_resolve_picks_it():
+    idx, keep, zc, raw = _case(R=32)
+    st = C.CoupledState("cpu", [0.0, 2.0])
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(32)])
+    valid = torch.ones(32, dtype=torch.bool)
+    fin = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
+    C.trunk_step(st, slots, valid, torch.zeros(32, dtype=torch.long), idx, keep, zc, raw, 1.0, fin, C.gumbel(_keys(32, pos0=1), idx))
+    after1 = {k: getattr(st, k)[slots].clone() for k in C.FIELDS}
+    C.trunk_step(st, slots, valid, torch.ones(32, dtype=torch.long), idx, keep, zc, raw, 1.0, fin, C.gumbel(_keys(32, pos0=2), idx))
+    for k in C.FIELDS:
+        assert torch.equal(getattr(st, "p_" + k)[slots], after1[k]), k
+    d = st.dump()
+    r = d["r0"]
+    assert r["steps"] == 2 and r["prev"]["steps"] == 1
+    assert C.resolve(r, 2) is r and C.resolve(r, 1) is r["prev"]
+    try:
+        C.resolve(r, 5); raise AssertionError("resolve accepted a 3-step gap")
+    except ValueError:
+        pass

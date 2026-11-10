@@ -198,8 +198,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         #            row becomes one-hot; the sampler cannot change it). `args_w` in (0.001, 0.5, 1, 1.5, 2).
         # Both need prewarp (the support/candidate set is the deployed warp's); in args mode the warp IS top-K/top-p 1.
         self.mode: str = str(cfg.get("mode", "filter"))
-        if self.mode not in ("filter", "cd", "args", "vasq"):
-            raise ValueError(f"vocab_vfd.mode {self.mode!r}: one of filter, cd, args, vasq")
+        #   trunk  : (11-10, coupled sampling) emit BASE's warped logits and, on the same logits and noise, decide QFD at every
+        #            coupled.trunk_thresholds threshold (value_steer/coupled.py); needs coupled.enabled
+        if self.mode not in ("filter", "cd", "args", "vasq", "trunk"):
+            raise ValueError(f"vocab_vfd.mode {self.mode!r}: one of filter, cd, args, vasq, trunk")
         #   vasq   : (11-06, Hen "replace the cd arm with the VAS Q-estimator baseline"; decode in this runner) VAS App. B.2's Q estimator, a
         #            LoRA copy of the base with a dueling head: pi_g ∝ pi_T(y) exp(beta A~(s, y)) on the deployed support, A~ = A - E_mu A
         #            (mu = pi_T's deployed law; V cancels in the normalisation). Each step runs the model TWICE in _model_forward: the base
@@ -520,6 +522,26 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._aa_start_buf = self._make_buffer(self.max_num_reqs, dtype=torch.int64)
             self._aa_factor_buf = self._make_buffer(self.max_num_reqs, dtype=torch.float32)
 
+        # COUPLED SAMPLING (Hen 2026-11-10; value_steer/coupled.py). The sampler's last step becomes Gumbel-max with counter noise
+        # u = hash(request seed, absolute position, token id), drawn on the runner's candidate set; every request must carry
+        # SamplingParams.extra_args["vs_seed"]. mode=trunk also decides QFD at every trunk_thresholds threshold inside base's pass.
+        # Filter and trunk only for now; the candidate step runs eager because it hands the sampler its candidates.
+        cc = cfg.get("coupled") or {}
+        self.coupled_on: bool = bool(cc.get("enabled", False))
+        self._cs_alphas = [float(a) for a in (cc.get("trunk_thresholds") or [])]   # calibrated thresholds c (z < logit(c) survives), one per alpha
+        self._cs = None; self._cs_cand = None; self._cs_seed_cache: dict = {}; self._cs_prefix_cache: dict = {}
+        if self.mode == "trunk" and not (self.coupled_on and self._cs_alphas):
+            raise ValueError("mode=trunk needs coupled.enabled and a non-empty coupled.trunk_thresholds")
+        if self.coupled_on:
+            if self.mode not in ("filter", "trunk"):
+                raise NotImplementedError(f"coupled sampling is built for mode filter and trunk only, not {self.mode!r}")
+            if not (self.vocab_vfd_enabled and self.prewarp and self.fast_prewarp):
+                raise ValueError("coupled sampling needs enabled + prewarp + fast_prewarp: the sampler draws on the runner's candidate set")
+            if any(not 0.0 < a < 1.0 for a in self._cs_alphas):
+                raise ValueError(f"coupled.trunk_thresholds must lie in (0, 1): {self._cs_alphas}")
+            self.fast_compile = False
+            self._cs_buf = {k: self._make_buffer(self.max_num_reqs, dtype=torch.int64) for k in ("seed", "pos", "valid", "gen", "slot")}
+
     # STEER CAPTURE (rebuttal 2026-10-19, Hen: option 2 steering scorer). vocab_vfd.capture = true stashes every forward's
     # post-final-norm hidden block with the prompt-capture runner's own code, so ONE steering engine yields pi (request factor 0)
     # and mu (request factor f) for the same teacher-forced sequence: the shared-reconstruction footing of the LoRA pass.
@@ -545,6 +567,101 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._install_actadd()
         if self.mode == "vasq":
             self._install_vasq()
+        if self.coupled_on:
+            self._install_coupled_sampler()
+
+    # ------------------------------------------------------------------ coupled sampling (11-10) -------------------------------------------
+    def _install_coupled_sampler(self) -> None:
+        """replace the last step of vLLM's sampler (TopKTopPSampler.forward, which receives the final logits after penalties, the
+        runner's warp/filter and temperature) with Gumbel-max under counter noise on this step's candidates (value_steer/coupled.py)"""
+        from . import coupled as C
+        self._cs = C.CoupledState(self.device, [math.log(a / (1.0 - a)) for a in self._cs_alphas])
+        tts = self.sampler.topk_topp_sampler
+        if tts.logprobs_mode in ("processed_logits", "processed_logprobs"):
+            raise NotImplementedError("coupled sampling returns no processed logits/logprobs")
+
+        orig_forward = tts.forward
+
+        def forward(logits, generators, k, p):
+            n = self.input_batch.num_reqs
+            if n == 0:
+                # vLLM's dummy sampler pass (memory profiling, warm-up): no request, nothing emitted; the stock sampler serves it
+                self._cs_cand = None
+                return orig_forward(logits, generators, k, p)
+            if logits.shape[0] != n:
+                raise NotImplementedError(f"coupled sampling: {logits.shape[0]} logit rows for {n} requests (speculative decoding?)")
+            cand = self._cs_cand; self._cs_cand = None
+            if cand is None or k is not None or p is not None:
+                raise RuntimeError("coupled sampling: no candidate set from the runner this step, or the request carries its own top-k/top-p "
+                                   "(issue requests with top_k=-1, top_p=1.0; the runner applies the deployed warp)")
+            if not self.input_batch.sampling_metadata.no_penalties and not self.prewarp_penalties:
+                raise RuntimeError("coupled sampling with request penalties needs prewarp_penalties (pi must be the penalised law)")
+            b = self._cs_buf
+            slots, valid, gen = b["slot"].gpu[:n], b["valid"].gpu[:n].bool(), b["gen"].gpu[:n]
+            keys = C.row_keys(b["seed"].gpu[:n], b["pos"].gpu[:n])
+            idx, keep, zc, raw, T, none = cand
+            s = logits.gather(1, idx)
+            g = C.gumbel(keys, idx)
+            if self.mode == "trunk":
+                col = C.trunk_step(self._cs, slots, valid, gen, idx, keep, zc, raw, T, s, g)
+            else:
+                col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
+            return idx.gather(1, col[:, None]).squeeze(1), None
+
+        tts.forward = forward
+
+    def _cs_seed(self, rid) -> int:
+        s = self._cs_seed_cache.get(rid)
+        if s is None:
+            st = self.requests[rid]
+            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
+            if "vs_seed" not in ea:
+                raise ValueError(f"coupled sampling: request {rid} carries no extra_args['vs_seed']")
+            s = int(ea["vs_seed"]) & ((1 << 63) - 1)
+            self._cs_seed_cache[rid] = s
+        return s
+
+    def _cs_prefix(self, rid):
+        """a branch's generated prefix (prompt tokens from extra_args['vs_gen_start'] on), counted as OUTPUT by the penalties"""
+        pre = self._cs_prefix_cache.get(rid)
+        if pre is None:
+            st = self.requests[rid]
+            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
+            gs = ea.get("vs_gen_start")
+            pre = [] if gs is None else list(st.prompt_token_ids[int(gs):])
+            self._cs_prefix_cache[rid] = pre
+        return pre
+
+    def _cs_fill(self, scheduler_output) -> None:
+        """per-step row buffers for the sampler: seed, absolute position of the token being sampled, prefill-complete flag,
+        generated-token index, state slot (host values from the scheduler's counts; one pinned copy, no device sync)"""
+        n = int(self.input_batch.num_reqs)
+        nst = scheduler_output.num_scheduled_tokens
+        b = self._cs_buf
+        for k, rid in enumerate(self.input_batch.req_ids[:n]):
+            comp = int(self.input_batch.num_computed_tokens_cpu[k]) + int(nst.get(rid, 0))
+            npt = int(self.input_batch.num_prompt_tokens[k])
+            b["seed"].np[k] = self._cs_seed(rid); b["pos"].np[k] = comp; b["valid"].np[k] = int(comp >= npt)
+            b["gen"].np[k] = comp - npt; b["slot"].np[k] = self._cs.slot(rid)
+        for v in b.values():
+            v.copy_to_gpu(n)
+
+    def coupled_dump(self) -> dict:
+        return {} if self._cs is None else self._cs.dump()
+
+    def coupled_set(self, mode: str, threshold: float | None = None) -> dict:
+        """between generation waves of one engine: trunk (base + all alphas) or filter at one threshold (a branch wave)"""
+        if self._cs is None:
+            raise RuntimeError("coupled_set needs coupled.enabled")
+        if mode not in ("trunk", "filter"):
+            raise ValueError(f"coupled_set: mode {mode!r} is not trunk or filter")
+        if threshold is not None:
+            c = float(threshold)
+            if not 0.0 < c < 1.0:
+                raise ValueError(f"coupled_set: threshold {c} outside (0, 1)")
+            self.default_thr = c; self._threshold_logit = math.log(c / (1.0 - c)); self._never_mask = False
+        self.mode = mode
+        return {"mode": self.mode, "threshold": self.default_thr}
 
     # ------------------------------------------------------------------ vas_q (11-06) ------------------------------------------------------
     def _install_vasq(self) -> None:
@@ -725,6 +842,8 @@ class VocabVFDModelRunner(GPUModelRunner):
 
     def _preprocess(self, scheduler_output, num_input_tokens, intermediate_tensors=None):
         out = super()._preprocess(scheduler_output, num_input_tokens, intermediate_tensors)
+        if self._cs is not None:
+            self._cs_fill(scheduler_output)
         if self.actadd_enabled:
             n = int(scheduler_output.total_num_scheduled_tokens)
             nreq = int(self.input_batch.num_reqs)
@@ -817,6 +936,12 @@ class VocabVFDModelRunner(GPUModelRunner):
         if logits.shape[0] != len(out):
             raise NotImplementedError("prewarp_penalties: logits rows != requests (speculative decoding is not supported)")
         from vllm.v1.sample.ops.penalties import apply_all_penalties
+        if self._cs is not None:
+            # a branch continues a trunk from its fork, its generated prefix arriving as prompt: presence/frequency count OUTPUT tokens,
+            # so the prefix is put back in front of the output (repetition counts prompt and output alike, unchanged by the move)
+            pre = [self._cs_prefix(rid) for rid in self.input_batch.req_ids[:len(out)]]
+            if any(pre):
+                out = [p_ + list(o) if p_ else o for p_, o in zip(pre, out)]
         logits = logits.to(torch.float32, copy=True)
         logits = apply_all_penalties(logits, md.prompt_token_ids, md.presence_penalties, md.frequency_penalties,
                                      md.repetition_penalties, out)
@@ -1060,6 +1185,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         elif self.mode == "cd":
             tilt = torch.sigmoid(-zc) / self.cd_beta
             newc = torch.where(keep, raw_c + (tilt * self.prewarp_temp).to(raw_c.dtype), ninf)
+        elif self.mode == "trunk":
+            newc = torch.where(keep, raw_c, ninf)                          # base's deployed warp; the alphas are decided in the sampler
         else:
             piT = torch.softmax((lf if lf is not None else logits.float()) / T, dim=-1).gather(1, idx)
             score = (piT + self.args_w * torch.sigmoid(-zc)).masked_fill(~keep, float("-inf"))
@@ -1068,6 +1195,8 @@ class VocabVFDModelRunner(GPUModelRunner):
             pick = idx == first
             newc = torch.where(pick, torch.zeros_like(raw_c), ninf)
         out = torch.full_like(logits, float("-inf")).scatter_(1, idx, newc)
+        if self._cs is not None:                                           # the coupled sampler draws on exactly these candidates
+            self._cs_cand = (idx, keep, zc, raw_c, T, (none.squeeze(1) if self.mode == "filter" else None))
         # ---- monitor statistics, candidate space, on the GPU (same definitions as the full path; not used by decoding)
         dep = torch.softmax(asc.masked_fill(~keep, float("-inf")), dim=-1)   # deployed law on the support
         if lse is not None and T == 1.0:

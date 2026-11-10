@@ -92,6 +92,16 @@ class ValueSteerWorkerExtension:
         snap = getattr(r, "rollout_snapshot", None)
         return {} if snap is None else snap()
 
+    def vs_coupled_dump(self) -> dict:
+        """The coupled sampler's per-request state since the last call (value_steer/coupled.py CoupledState.dump), then cleared:
+        {req_id: {lpi, own_lmu, n_fallback, steps, alpha: [{forked, fork_gen, fork_tok, lmu, lpi_at_fork, fork_lmu_tok, fork_lpi_tok}]}}"""
+        r = getattr(self.model_runner, "coupled_dump", None)
+        return {} if r is None else r()
+
+    def vs_coupled_set(self, mode: str, threshold=None) -> dict:
+        """switch the coupled runner between waves: mode trunk, or filter at `threshold` (value_steer/coupled.py)"""
+        return self.model_runner.coupled_set(mode, threshold)
+
     def vs_logits_law(self) -> dict:
         """What compute_logits does to lm_head(h) besides the matmul: the logits processor's scale and soft cap (Gemma), so an
         out-of-engine re-projection (ss_condtv_score) reproduces the runner's logits and value-logits (2026-09-22)."""
