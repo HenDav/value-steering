@@ -167,3 +167,59 @@ def test_prev_is_the_state_before_the_latest_step_and_resolve_picks_it():
         C.resolve(r, 5); raise AssertionError("resolve accepted a 3-step gap")
     except ValueError:
         pass
+
+
+def _runner_cd_logits(raw, keep, zc, beta, T):
+    """mode cd's output at the candidates, as _mask_logits_cand_eager writes it, then / T as the sampler does"""
+    zcm = zc.masked_fill(~keep, float("inf"))
+    tilt = torch.sigmoid(-zcm) / beta
+    newc = torch.where(keep, raw + (tilt * T).to(raw.dtype), torch.full_like(raw, float("-inf")))
+    return newc.float() / T
+
+
+def _runner_args_pick(raw, idx, zc, w, K, piT):
+    kth = torch.topk(raw, K, dim=1).values[:, -1:]
+    kk = raw >= kth
+    big = torch.iinfo(torch.long).max
+    score = (piT + w * torch.sigmoid(-zc.masked_fill(~kk, float("inf")))).masked_fill(~kk, float("-inf"))
+    smax = score.max(dim=1, keepdim=True).values
+    first = torch.where(kk & (score == smax), idx, torch.full_like(idx, big)).min(dim=1, keepdim=True).values
+    return (idx == first).to(torch.int8).argmax(dim=1)
+
+
+def test_cd_and_args_stats_match_the_runner_laws():
+    idx, keep, zc, raw = _case(R=64, M=40, seed=5)
+    raw = raw.to(torch.bfloat16)
+    T = 1.0; betas = [5.0, 1.0, 0.1]; ws = [0.001, 1.0, 2.0]
+    st = C.CoupledState("cpu", [0.0], cd_betas=betas, args_ws=ws, args_k=10)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(64)]); valid = torch.ones(64, dtype=torch.bool)
+    fin = torch.where(keep, raw.float() / T, torch.full_like(raw, float("-inf"), dtype=torch.float32))
+    full = torch.cat([raw.float(), torch.randn(64, 200)], 1)            # pi_T over a wider vocabulary than the candidates
+    piT = torch.softmax(full / T, 1)[:, :raw.shape[1]]
+    y_col = C.trunk_step(st, slots, valid, torch.zeros(64, dtype=torch.long), idx, keep, zc.masked_fill(~keep, float("inf")), raw, T, fin,
+                         C.gumbel(_keys(64), idx), zc_all=zc, piT_full=piT)
+    logpi = torch.log_softmax(fin, 1)
+    for b, beta in enumerate(betas):
+        lmu = torch.log_softmax(_runner_cd_logits(raw, keep, zc, beta, T), 1)
+        d = (lmu - logpi).gather(1, y_col[:, None]).squeeze(1)
+        L = torch.where(keep, lmu - logpi, torch.full_like(lmu, float("-inf"))).max(1).values.clamp(min=0)
+        assert torch.allclose(st.cd_d[slots, b], d.double(), atol=1e-5) and torch.allclose(st.cd_L[slots, b], L.double(), atol=1e-5)
+    for j, w in enumerate(ws):
+        pick = _runner_args_pick(raw.float(), idx, zc, w, 10, piT)
+        hit = pick == y_col
+        assert torch.equal(torch.isfinite(st.ar_d[slots, j]), hit)
+        assert torch.allclose(st.ar_d[slots, j][hit], -logpi.gather(1, y_col[:, None]).squeeze(1)[hit].double(), atol=1e-6)
+        lpp = logpi.gather(1, pick[:, None]).squeeze(1)
+        assert torch.equal(torch.isinf(st.ar_L[slots, j]), ~torch.isfinite(lpp))
+
+
+def test_checksum_is_order_free_and_sensitive():
+    idx, keep, zc, raw = _case(R=8, M=24, seed=9)
+    fin = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
+    a = C._checksum(fin, idx, keep)
+    p = torch.randperm(24)
+    assert torch.equal(a, C._checksum(fin[:, p], idx[:, p], keep[:, p]))
+    bumped = fin.clone(); r, c = 3, int(keep[3].nonzero()[0])
+    bumped[r, c] = torch.nextafter(bumped[r, c], torch.tensor(float("inf")))   # one ulp
+    b = C._checksum(bumped, idx, keep)
+    assert b[r] != a[r] and torch.equal(torch.cat([b[:r], b[r + 1:]]), torch.cat([a[:r], a[r + 1:]]))

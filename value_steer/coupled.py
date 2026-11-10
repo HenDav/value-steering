@@ -20,7 +20,8 @@ from __future__ import annotations
 import torch
 
 M32 = 0xFFFFFFFF
-FIELDS = ("coupled", "fork_gen", "fork_tok", "lmu", "lpi_at_fork", "fork_lmu_tok", "fork_lpi_tok", "lpi", "own_lmu", "nfb", "nsteps")
+FIELDS = ("coupled", "fork_gen", "fork_tok", "lmu", "lpi_at_fork", "fork_lmu_tok", "fork_lpi_tok", "lpi", "own_lmu", "nfb", "nsteps",
+          "chk", "cd_d", "cd_L", "ar_d", "ar_L")
 
 
 def _fmix32(x: torch.Tensor) -> torch.Tensor:
@@ -79,10 +80,14 @@ def sample_full(logits: torch.Tensor, keys: torch.Tensor, chunk_elems: int = 1 <
 class CoupledState:
     """per-request statistics, kept on the GPU in slots that are never reused within an engine's life (dumped, then cleared)"""
 
-    def __init__(self, device, alphas_logit):
+    def __init__(self, device, alphas_logit, cd_betas=(), args_ws=(), args_k=10):
         self.device = device
         self.thr = torch.tensor(list(alphas_logit), dtype=torch.float32, device=device)   # [A], logit space (z < thr survives)
         self.A = int(self.thr.numel())
+        # TR/DR inputs for the head-based reweightings, accumulated along base's own tokens in the trunk (no forks for them)
+        self.cd_beta = torch.tensor(list(cd_betas), dtype=torch.float32, device=device); self.B = int(self.cd_beta.numel())
+        self.args_w = torch.tensor(list(args_ws), dtype=torch.float32, device=device); self.W = int(self.args_w.numel())
+        self.args_k = int(args_k)
         self.slot_of: dict[str, int] = {}
         self.cap = 0
         self._grow(1024)
@@ -106,6 +111,12 @@ class CoupledState:
         self.own_lmu = g(o.get("own_lmu"), (n,), 0.0, torch.float64)        # sum log mu at the request's own tokens (filter mode)
         self.nfb = g(o.get("nfb"), (n,), 0, torch.long)                     # own steps that took the no-survivor fallback
         self.nsteps = g(o.get("nsteps"), (n,), 0, torch.long)
+        self.chk = g(o.get("chk"), (n,), 0, torch.long)                       # running hash of base's final logits at its candidates (replay check)
+        B, W = max(self.B, 1), max(self.W, 1)
+        self.cd_d = g(o.get("cd_d"), (n, B), 0.0, torch.float64)              # Delta = sum log mu_beta(y) - log pi(y) along base's tokens
+        self.cd_L = g(o.get("cd_L"), (n, B), 0.0, torch.float64)              # sum log Lambda_t, Lambda_t = max(1, max_supp mu/pi)
+        self.ar_d = g(o.get("ar_d"), (n, W), 0.0, torch.float64)              # the same for ARGS (-inf once base leaves the greedy path)
+        self.ar_L = g(o.get("ar_L"), (n, W), 0.0, torch.float64)              # (+inf when ARGS picks a token outside pi's support)
         # each request's state BEFORE its latest step: with async scheduling vLLM runs one more step after a request's final token and
         # discards that token, so the driver reads `prev` whenever the recorded steps exceed the request's real length by one
         for k in FIELDS:
@@ -130,7 +141,11 @@ class CoupledState:
 
     def _records(self, c, prefix, s):
         r = {"lpi": float(c[prefix + "lpi"][s]), "own_lmu": float(c[prefix + "own_lmu"][s]), "n_fallback": int(c[prefix + "nfb"][s]),
-             "steps": int(c[prefix + "nsteps"][s])}
+             "steps": int(c[prefix + "nsteps"][s]), "chk": int(c[prefix + "chk"][s])}
+        if self.B:
+            r["cd"] = [{"d": float(c[prefix + "cd_d"][s, b]), "L": float(c[prefix + "cd_L"][s, b])} for b in range(self.B)]
+        if self.W:
+            r["args"] = [{"d": float(c[prefix + "ar_d"][s, w]), "L": float(c[prefix + "ar_L"][s, w])} for w in range(self.W)]
         if self.A:
             r["alpha"] = [{"forked": not bool(c[prefix + "coupled"][s, a]), "fork_gen": int(c[prefix + "fork_gen"][s, a]),
                            "fork_tok": int(c[prefix + "fork_tok"][s, a]), "lmu": float(c[prefix + "lmu"][s, a]),
@@ -165,7 +180,50 @@ def resolve(rec: dict, length: int) -> dict:
     raise ValueError(f"coupled record has {rec['steps']} steps for an output of {length} tokens: not 0 or 1 discarded step")
 
 
-def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_final, g):
+def _checksum(s_final, idx, keep):
+    """order-independent integer hash of a row's final logits at its support (bit patterns x token-id weights, int64 wraparound)"""
+    bits = s_final.float().contiguous().view(torch.int32).long() & M32
+    w = ((idx * 0x9E3779B1) & M32) | 1
+    return torch.where(keep, bits * w, torch.zeros_like(bits)).sum(dim=1)
+
+
+def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full):
+    """CD (beta) and ARGS (w) along base's own token: Delta_t = log mu(y) - log pi(y) and log Lambda_t, with each method's law built
+    exactly as the runner's cd / args modes build it (CD: raw + (T V / beta) in the logits' dtype, then / T; ARGS: top-K of the
+    untruncated pi_T, argmax pi_T + w V, ties smallest id). V = sigmoid(-z) at the candidates (z unmasked)."""
+    V = torch.sigmoid(-zc_all)
+    neg = torch.full_like(logpi, float("-inf"))
+    lpy = logpi.gather(1, y_col[:, None])                                              # [R,1]
+    if st.B:
+        tilt = (V.unsqueeze(2) / st.cd_beta.view(1, 1, -1) * T).to(raw.dtype)            # [R,M,B]
+        s_cd = torch.where(keep.unsqueeze(2), (raw.unsqueeze(2) + tilt).float() / T, float("-inf"))
+        lmu = torch.log_softmax(s_cd, dim=1)
+        d = lmu.gather(1, y_col.view(-1, 1, 1).expand(-1, 1, st.B)).squeeze(1) - lpy     # [R,B]
+        rat = torch.where(keep.unsqueeze(2), lmu - logpi.unsqueeze(2), float("-inf"))
+        L = rat.max(dim=1).values.clamp(min=0.0)
+        v = valid.unsqueeze(1)
+        st.cd_d[slots] = st.cd_d[slots] + torch.where(v, d.double(), torch.zeros_like(d, dtype=torch.float64))
+        st.cd_L[slots] = st.cd_L[slots] + torch.where(v, L.double(), torch.zeros_like(L, dtype=torch.float64))
+    if st.W:
+        K = min(st.args_k, raw.shape[1])
+        kth = torch.topk(raw, K, dim=1).values[:, -1:]
+        kk = raw >= kth                                                                    # top-K with ties, as vLLM's top-k keeps them
+        big = torch.iinfo(torch.long).max
+        sc = torch.where(kk.unsqueeze(2), piT_full.unsqueeze(2) + st.args_w.view(1, 1, -1) * V.unsqueeze(2), float("-inf"))  # [R,M,W]
+        smax = sc.max(dim=1, keepdim=True).values
+        ida = idx.unsqueeze(2).expand_as(sc)
+        first = torch.where((sc == smax) & kk.unsqueeze(2), ida, torch.full_like(ida, big)).min(dim=1, keepdim=True).values
+        pick = (ida == first).to(torch.int8).argmax(dim=1)                               # [R,W] column of ARGS's token
+        hit = pick == y_col.unsqueeze(1)
+        d = torch.where(hit, -lpy.expand_as(hit.float()).to(torch.float64), torch.full(hit.shape, float("-inf"), dtype=torch.float64, device=hit.device))
+        lp_pick = logpi.gather(1, pick).double()                                           # -inf when the pick lies outside pi's support
+        L = torch.where(torch.isfinite(lp_pick), (-lp_pick).clamp(min=0.0), torch.full_like(lp_pick, float("inf")))
+        v = valid.unsqueeze(1)
+        st.ar_d[slots] = st.ar_d[slots] + torch.where(v, d, torch.zeros_like(d))
+        st.ar_L[slots] = st.ar_L[slots] + torch.where(v, L, torch.zeros_like(L))
+
+
+def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_final, g, zc_all=None, piT_full=None):
     """one trunk step on the candidates. raw [R,M]: logits before the filter at the candidates (penalised as the sampler sees them);
     s_final [R,M] = final logits at the candidates (base's warp: raw/T on the support, -inf off it); g [R,M] Gumbel noise.
     Returns the column base samples (y_col). All alphas share s_final + g, so their decisions use base's exact numbers."""
@@ -174,6 +232,11 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)        # deployed pi on the support
     sc = s_final + g
     y_col = argmax_min_id(sc, idx)
+    st.chk[slots] = torch.where(valid, st.chk[slots] * 1000003 + _checksum(s_final, idx, keep), st.chk[slots])
+    if st.B or st.W:
+        if zc_all is None or (st.W and piT_full is None):
+            raise RuntimeError("trunk_step: CD/ARGS statistics need the unmasked z and (ARGS) the untruncated pi_T at the candidates")
+        _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full)
     if st.A == 0:
         _own_update(st, slots, valid, logpi.gather(1, y_col[:, None]).squeeze(1).double(), None, None)
         return y_col
