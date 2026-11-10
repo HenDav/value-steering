@@ -537,6 +537,17 @@ class VocabVFDModelRunner(GPUModelRunner):
             raise ValueError("mode=trunk needs coupled.enabled")
         if (self._cs_alphas or self._cs_cd or self._cs_aw) and self.mode != "trunk":
             raise ValueError("coupled.trunk_thresholds / cd_betas / args_ws are trunk-only (they are decided on base's own logits)")
+        # REPLAY (Hen 11-10, the exact path): a trunk re-run of a recorded base pass with, at every step, one extra forward per setting
+        # (a LoRA adapter, or ActAdd at a factor) on that setting's own copy of the KV / Mamba state, so mu_s is computed on base's
+        # prefix in base's own step. Base's rows must reproduce the recorded pass bit for bit (checksums); piecewise graphs or eager only.
+        self._rp = [dict(x) for x in (cc.get("replay") or [])]
+        self._rp_kv = None; self._rp_h = None; self._rp_reqs = []; self._rp_lm = None; self._rp_ready = False
+        if self._rp:
+            if self.mode != "trunk":
+                raise ValueError("coupled.replay is a trunk re-run")
+            for x in self._rp:
+                if (x.get("lora") is None) == (x.get("factor") is None):
+                    raise ValueError(f"coupled.replay setting {x}: exactly one of lora (adapter dir) or factor (ActAdd)")
         if self.coupled_on:
             if self.mode not in ("filter", "trunk", "cd", "args"):
                 raise NotImplementedError(f"coupled sampling is built for mode filter, trunk, cd and args, not {self.mode!r}")
@@ -581,10 +592,29 @@ class VocabVFDModelRunner(GPUModelRunner):
         runner's warp/filter and temperature) with Gumbel-max under counter noise on this step's candidates (value_steer/coupled.py)"""
         from . import coupled as C
         self._cs = C.CoupledState(self.device, [math.log(a / (1.0 - a)) for a in self._cs_alphas], cd_betas=self._cs_cd, args_ws=self._cs_aw,
-                                  args_k=self.args_k)
+                                  args_k=self.args_k, n_replay=len(self._rp))
         tts = self.sampler.topk_topp_sampler
         if tts.logprobs_mode in ("processed_logits", "processed_logprobs"):
             raise NotImplementedError("coupled sampling returns no processed logits/logprobs")
+        if self._rp:
+            from vllm.lora.request import LoRARequest
+            mode_ = str(getattr(self.compilation_config, "cudagraph_mode", "")).upper()
+            if "FULL" in mode_:
+                raise ValueError(f"replay needs piecewise CUDA graphs or eager (cudagraph_mode {mode_}): a FULL graph would replay base's cache "
+                                 "addresses in the setting passes")
+            for i, x in enumerate(self._rp):
+                if x.get("lora") is not None:
+                    if getattr(self, "lora_manager", None) is None:
+                        raise ValueError("replay LoRA settings need enable_lora=True")
+                    rq = LoRARequest(f"rp{i}", 7001 + i, x["lora"])
+                    if not self.add_lora(rq):
+                        raise ValueError(f"replay: the LoRA manager refused {x['lora']}")
+                    self._rp_reqs.append(rq)
+                else:
+                    if not self.actadd_enabled:
+                        raise ValueError("replay ActAdd settings need vocab_vfd.actadd enabled (the hooks, at factor 0 for base)")
+                    self._rp_reqs.append(None)
+            self.strict = True
 
         orig_forward = tts.forward
 
@@ -610,11 +640,80 @@ class VocabVFDModelRunner(GPUModelRunner):
             g = C.gumbel(keys, idx)
             if self.mode == "trunk":
                 col = C.trunk_step(self._cs, slots, valid, gen, idx, keep, zc, raw, T, s, g, zc_all=zc_all, piT_full=piT)
+                if self._rp:
+                    hs = self._rp_h; self._rp_h = None
+                    if hs is None or len(hs) != len(self._rp):
+                        raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
+                    C.replay_step(self._cs, slots, valid, idx, keep, raw, T, col, [self._rp_logp(h) for h in hs])
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
             return idx.gather(1, col[:, None]).squeeze(1), None
 
         tts.forward = forward
+
+    def _rp_logp(self, h):
+        """log mu_s [R, V] of one setting's hidden rows: the LM head, then the cell's law (temperature -> top-k -> top-p, vLLM's own
+        warp function, the pinned nucleus kernel) on the setting's own logits"""
+        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        lg = self._rp_lm(h)
+        R = lg.shape[0]; T = max(self.prewarp_temp, 1e-5); dev = lg.device
+        kk = None if self.prewarp_top_k <= 0 else torch.full((R,), self.prewarp_top_k, device=dev, dtype=torch.long)
+        pp = None if self.prewarp_top_p >= 1.0 else torch.full((R,), self.prewarp_top_p, device=dev, dtype=torch.float32)
+        return torch.log_softmax(apply_top_k_top_p(lg.float() / T, kk, pp), dim=-1)
+
+    def _kv_clone(self) -> dict:
+        """a zeroed copy of every KV / Mamba state storage, each layer's view rebuilt on its storage's copy (vas_q's rule: one copy per
+        underlying storage, so hybrid models' shared block pools stay shared in the copy)"""
+        ctx = self.compilation_config.static_forward_context; seen = {}; est = {}
+        def _clone(t):
+            if isinstance(t, torch.Tensor):
+                st = t.untyped_storage(); sk = st.data_ptr()
+                if sk not in seen: seen[sk] = torch.zeros(st.nbytes(), dtype=torch.uint8, device=t.device)
+                return seen[sk].view(t.dtype).as_strided(t.size(), t.stride(), t.storage_offset())
+            if isinstance(t, (list, tuple)): return type(t)(_clone(u) for u in t)
+            raise TypeError(f"kv clone: unexpected kv_cache entry {type(t).__name__}")
+        for name, layer in ctx.items():
+            kv = getattr(layer, "kv_cache", None)
+            if kv is None or (isinstance(kv, (list, tuple)) and len(kv) == 0): continue
+            est[name] = _clone(kv)
+        return est
+
+    def _rp_swap(self, j) -> None:
+        ctx = self.compilation_config.static_forward_context
+        kv = self._rp_kv[j]
+        for name in kv:
+            layer = ctx[name]; cur = layer.kv_cache; layer.kv_cache = kv[name]; kv[name] = cur
+
+    def _rp_forward(self, out, input_ids, positions, intermediate_tensors, inputs_embeds, model_kwargs):
+        N = int((input_ids if input_ids is not None else inputs_embeds).shape[0]); R = int(self.input_batch.num_reqs)
+        # a captured graph's output lives in graph-owned memory that the next replay of the same graph overwrites: copy each pass out
+        out = out.clone(); hs = []
+        aa_base = self._aa_coef.clone() if self.actadd_enabled else None
+        for j, x in enumerate(self._rp):
+            self._rp_swap(j)
+            try:
+                from vllm.forward_context import get_forward_context as _gfc
+                try:
+                    _fc = _gfc()
+                    if getattr(_fc, "all_moe_layers", None) is not None: _fc.moe_layer_index = 0
+                except AssertionError:
+                    pass
+                rq = self._rp_reqs[j]
+                if rq is not None:
+                    self._set_active_loras((rq.lora_int_id,) * R, (rq.lora_int_id,) * N, {rq})
+                if x.get("factor") is not None:
+                    n = int(self.input_batch.num_reqs)
+                    fb = torch.full((n,), float(x["factor"]), dtype=torch.float32, device=self._aa_coef.device)
+                    fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu, self._aa_start_buf.gpu[:n], fb, N)
+                hs.append(super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
+                                                 inputs_embeds=inputs_embeds, **model_kwargs).clone())
+            finally:
+                if self._rp_reqs[j] is not None:
+                    self._set_active_loras((0,) * R, (0,) * N, set())
+                if aa_base is not None:
+                    self._aa_coef.copy_(aa_base)
+                self._rp_swap(j)
+        return torch.cat([out] + hs, dim=-1)
 
     def _cs_seed(self, rid) -> int:
         s = self._cs_seed_cache.get(rid)
@@ -715,6 +814,9 @@ class VocabVFDModelRunner(GPUModelRunner):
 
     def initialize_kv_cache(self, kv_cache_config, *args, **kwargs):
         out = super().initialize_kv_cache(kv_cache_config, *args, **kwargs)
+        if self._rp:
+            self._rp_kv = [self._kv_clone() for _ in self._rp]; self._rp_ready = True
+            print(f"[replay] {len(self._rp)} setting cache copies", flush=True)
         if self.mode == "vasq":
             # the estimator's own KV / Mamba state: one zero tensor per DISTINCT cache tensor (layers that share a cache -- Gemma 4's KV-shared
             # layers -- keep sharing in the copy), bound by layer name and swapped in for the estimator pass
@@ -748,6 +850,8 @@ class VocabVFDModelRunner(GPUModelRunner):
     def _model_forward(self, input_ids=None, positions=None, intermediate_tensors=None, inputs_embeds=None, **model_kwargs):
         out = super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
                                      inputs_embeds=inputs_embeds, **model_kwargs)
+        if self._rp and self._rp_ready:
+            return self._rp_forward(out, input_ids, positions, intermediate_tensors, inputs_embeds, model_kwargs)
         if self.mode != "vasq" or not self._vq_ready:
             return out
         N = int((input_ids if input_ids is not None else inputs_embeds).shape[0]); R = int(self.input_batch.num_reqs)
@@ -968,7 +1072,14 @@ class VocabVFDModelRunner(GPUModelRunner):
     def _install_value_filter(self) -> None:
         orig = self.model.compute_logits   # bound method (the frozen LM head)
 
+        self._rp_lm = lambda h: orig(h)
+        Hd = self.model_config.get_hidden_size()
+
         def compute_logits(hidden_states, *a, **kw):
+            if self._rp and hidden_states.shape[-1] == Hd * (1 + len(self._rp)):
+                # replay: base | setting_1 | ... ; the settings' rows are kept for the sampler step, base continues as usual
+                self._rp_h = [hidden_states[..., Hd * (j + 1):Hd * (j + 2)].contiguous() for j in range(len(self._rp))]
+                hidden_states = hidden_states[..., :Hd].contiguous()
             logits = orig(hidden_states, *a, **kw)
             self._pen_applied = False
             try:

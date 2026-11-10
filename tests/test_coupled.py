@@ -223,3 +223,19 @@ def test_checksum_is_order_free_and_sensitive():
     bumped[r, c] = torch.nextafter(bumped[r, c], torch.tensor(float("inf")))   # one ulp
     b = C._checksum(bumped, idx, keep)
     assert b[r] != a[r] and torch.equal(torch.cat([b[:r], b[r + 1:]]), torch.cat([a[:r], a[r + 1:]]))
+
+
+def test_replay_step_null_is_exact_and_zeros_are_counted():
+    idx, keep, zc, raw = _case(R=32, M=24, seed=11)
+    V = 1000; T = 1.0
+    st = C.CoupledState("cpu", [], n_replay=2)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(32)]); valid = torch.ones(32, dtype=torch.bool)
+    fin = torch.where(keep, raw / T, torch.full_like(raw, float("-inf")))
+    y_col = C.argmax_min_id(fin + C.gumbel(_keys(32), idx), idx)
+    logpi_c = torch.log_softmax(fin, 1)
+    null = torch.full((32, V), float("-inf")).scatter(1, idx, logpi_c)      # mu = pi exactly
+    other = null.clone(); other.scatter_(1, idx.gather(1, y_col[:, None]), float("-inf"))   # mu drops base's token everywhere
+    other = torch.log_softmax(other, 1)
+    C.replay_step(st, slots, valid, idx, keep, raw, T, y_col, [null, other])
+    assert float(st.rp_d[slots, 0].abs().max()) == 0.0 and float(st.rp_L[slots, 0].abs().max()) == 0.0 and int(st.rp_z[slots, 0].sum()) == 0
+    assert bool(torch.isinf(st.rp_d[slots, 1]).all()) and int(st.rp_z[slots, 1].sum()) == 32

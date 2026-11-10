@@ -21,7 +21,7 @@ import torch
 
 M32 = 0xFFFFFFFF
 FIELDS = ("coupled", "fork_gen", "fork_tok", "lmu", "lpi_at_fork", "fork_lmu_tok", "fork_lpi_tok", "lpi", "own_lmu", "nfb", "nsteps",
-          "chk", "cd_d", "cd_L", "ar_d", "ar_L")
+          "chk", "cd_d", "cd_L", "ar_d", "ar_L", "rp_d", "rp_L", "rp_z")
 
 
 def _fmix32(x: torch.Tensor) -> torch.Tensor:
@@ -80,7 +80,7 @@ def sample_full(logits: torch.Tensor, keys: torch.Tensor, chunk_elems: int = 1 <
 class CoupledState:
     """per-request statistics, kept on the GPU in slots that are never reused within an engine's life (dumped, then cleared)"""
 
-    def __init__(self, device, alphas_logit, cd_betas=(), args_ws=(), args_k=10):
+    def __init__(self, device, alphas_logit, cd_betas=(), args_ws=(), args_k=10, n_replay=0):
         self.device = device
         self.thr = torch.tensor(list(alphas_logit), dtype=torch.float32, device=device)   # [A], logit space (z < thr survives)
         self.A = int(self.thr.numel())
@@ -88,6 +88,7 @@ class CoupledState:
         self.cd_beta = torch.tensor(list(cd_betas), dtype=torch.float32, device=device); self.B = int(self.cd_beta.numel())
         self.args_w = torch.tensor(list(args_ws), dtype=torch.float32, device=device); self.W = int(self.args_w.numel())
         self.args_k = int(args_k)
+        self.S = int(n_replay)                                                 # replay settings: model-changing methods scored in base's own step
         self.slot_of: dict[str, int] = {}
         self.cap = 0
         self._grow(1024)
@@ -117,6 +118,10 @@ class CoupledState:
         self.cd_L = g(o.get("cd_L"), (n, B), 0.0, torch.float64)              # sum log Lambda_t, Lambda_t = max(1, max_supp mu/pi)
         self.ar_d = g(o.get("ar_d"), (n, W), 0.0, torch.float64)              # the same for ARGS (-inf once base leaves the greedy path)
         self.ar_L = g(o.get("ar_L"), (n, W), 0.0, torch.float64)              # (+inf when ARGS picks a token outside pi's support)
+        S = max(self.S, 1)
+        self.rp_d = g(o.get("rp_d"), (n, S), 0.0, torch.float64)              # replay: sum log mu_s(y) - log pi(y) (-inf after a genuine zero)
+        self.rp_L = g(o.get("rp_L"), (n, S), 0.0, torch.float64)              # replay: sum log Lambda_t over pi's support
+        self.rp_z = g(o.get("rp_z"), (n, S), 0, torch.long)                   # replay: base tokens outside mu_s's support (genuine zeros)
         # each request's state BEFORE its latest step: with async scheduling vLLM runs one more step after a request's final token and
         # discards that token, so the driver reads `prev` whenever the recorded steps exceed the request's real length by one
         for k in FIELDS:
@@ -144,6 +149,9 @@ class CoupledState:
              "steps": int(c[prefix + "nsteps"][s]), "chk": int(c[prefix + "chk"][s])}
         if self.B:
             r["cd"] = [{"d": float(c[prefix + "cd_d"][s, b]), "L": float(c[prefix + "cd_L"][s, b])} for b in range(self.B)]
+        if self.S:
+            r["replay"] = [{"d": float(c[prefix + "rp_d"][s, j]), "L": float(c[prefix + "rp_L"][s, j]), "zeros": int(c[prefix + "rp_z"][s, j])}
+                           for j in range(self.S)]
         if self.W:
             r["args"] = [{"d": float(c[prefix + "ar_d"][s, w]), "L": float(c[prefix + "ar_L"][s, w])} for w in range(self.W)]
         if self.A:
@@ -276,6 +284,24 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     st.coupled[slots] = c & ~fork
     _own_update(st, slots, valid, lpi_y, None, None)
     return y_col
+
+
+def replay_step(st: CoupledState, slots, valid, idx, keep, raw, T, y_col, mu_logp):
+    """one replay step: base's row is bit-identical to its recorded pass (the checksum proves it), and each model-changing setting s
+    ran its own forward on the SAME prefix in the SAME step. mu_logp[s] [R, V] = log mu_s under the cell's law (temperature -> top-k ->
+    top-p on the setting's own logits; -inf off its support). Accumulates Delta, log Lambda over pi's support, and genuine zeros."""
+    neg = torch.full_like(raw, float("-inf"), dtype=torch.float32)
+    logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)
+    y_tok = idx.gather(1, y_col[:, None])                                               # [R,1]
+    lpy = logpi.gather(1, y_col[:, None]).squeeze(1).double()
+    for j, mu in enumerate(mu_logp):
+        lmy = mu.gather(1, y_tok).squeeze(1).double()
+        zero = torch.isinf(lmy)
+        d = lmy - lpy                                                                    # -inf at a genuine zero, and it stays -inf
+        L = torch.where(keep, mu.gather(1, idx) - logpi, torch.full_like(logpi, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
+        st.rp_d[slots, j] = st.rp_d[slots, j] + torch.where(valid, d, torch.zeros_like(d))
+        st.rp_L[slots, j] = st.rp_L[slots, j] + torch.where(valid, L, torch.zeros_like(L))
+        st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).long()
 
 
 def own_step(st: CoupledState, slots, valid, idx, keep, raw, T, s_final, g, fallback_rows=None):
