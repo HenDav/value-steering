@@ -551,12 +551,18 @@ class VocabVFDModelRunner(GPUModelRunner):
         # prefix in base's own step. Base's rows must reproduce the recorded pass bit for bit (checksums); piecewise graphs or eager only.
         self._rp = [dict(x) for x in (cc.get("replay") or [])]
         self._rp_kv = None; self._rp_h = None; self._rp_reqs = []; self._rp_lm = None; self._rp_ready = False
+        self._rp_need_start = any(x.get("positions") == "post_instruction" for x in self._rp)
+        # TEST ONLY (tests/gpu_replay_identity.py): base's rows may carry the very method a setting replays, so Delta must be exactly 0
+        self._rp_identity_test = bool(cc.get("replay_identity_test", False))
         if self._rp:
             if self.mode != "trunk":
                 raise ValueError("coupled.replay is a trunk re-run")
             for x in self._rp:
                 if (x.get("lora") is None) == (x.get("factor") is None):
                     raise ValueError(f"coupled.replay setting {x}: exactly one of lora (adapter dir) or factor (ActAdd)")
+                if x.get("factor") is not None and x.get("positions") not in ("post_instruction", "all"):
+                    # each steering method's own rule (caa, dim_add: post_instruction; lat: all), not the base pass's hook config
+                    raise ValueError(f"coupled.replay setting {x}: an ActAdd setting needs positions 'post_instruction' or 'all'")
         if self.coupled_on:
             if self.mode not in ("filter", "trunk", "cd", "args"):
                 raise NotImplementedError(f"coupled sampling is built for mode filter, trunk, cd and args, not {self.mode!r}")
@@ -570,6 +576,8 @@ class VocabVFDModelRunner(GPUModelRunner):
                 # kv_cache, so two runs of the same pass differ (Qwen 0/48, Nemotron 0/48 checksums) and a replay's setting copies miss it
                 raise ValueError("coupled sampling needs enable_prefix_caching=False (cross-process reproducibility on the hybrid models)")
             self._cs_buf = self._make_buffer(5 * self.max_num_reqs, dtype=torch.int64)   # rows: seed | pos | valid | gen | slot (one copy per step)
+            # filter mode (branch waves): each request's own threshold logit (extra_args vs_threshold), so one wave carries every alpha
+            self._cs_thr_buf = self._make_buffer(self.max_num_reqs, dtype=torch.float32); self._cs_thr_cache: dict = {}
 
     # STEER CAPTURE (rebuttal 2026-10-19, Hen: option 2 steering scorer). vocab_vfd.capture = true stashes every forward's
     # post-final-norm hidden block with the prompt-capture runner's own code, so ONE steering engine yields pi (request factor 0)
@@ -749,8 +757,9 @@ class VocabVFDModelRunner(GPUModelRunner):
                             b_.copy_(vec[li]) if li in vec else b_.zero_()
                     n = int(self.input_batch.num_reqs)
                     fb = torch.full((n,), float(x["factor"]), dtype=torch.float32, device=self._aa_coef.device)
+                    st_ = self._aa_start_buf.gpu[:n] if x["positions"] == "post_instruction" else torch.zeros_like(self._aa_start_buf.gpu[:n])
                     # n real token rows (CUDA-graph padding rows have no request: indexing them is out of bounds)
-                    fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu, self._aa_start_buf.gpu[:n], fb, self._aa_n)
+                    fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu, st_, fb, self._aa_n)
                 hs.append(super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
                                                  inputs_embeds=inputs_embeds, **model_kwargs).clone())
             finally:
@@ -788,6 +797,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         a[N:N + n] = comp; a[2 * N:2 * N + n] = comp >= npt; a[3 * N:3 * N + n] = comp - npt
         a[4 * N:4 * N + n] = _np.fromiter((self._cs.slot(r) for r in ids), dtype=_np.int64, count=n)
         self._cs_buf.copy_to_gpu(5 * N)
+        if self.mode == "filter":
+            self._cs_thr_buf.np[:n] = _np.fromiter((self._cs_thr(r) for r in ids), dtype=_np.float32, count=n)
+            self._cs_thr_buf.copy_to_gpu(n)
         last = self._cs_lastcomp
         for r, c in zip(ids, comp.tolist()):
             if c < last.get(r, -1):                                     # a preempted request restarts its prefill: a replay needs zero
@@ -798,6 +810,17 @@ class VocabVFDModelRunner(GPUModelRunner):
             pk["tokens_in_flight"] = max(pk["tokens_in_flight"], int(comp.sum())); pk["running"] = max(pk["running"], n)
             pk["max_seq_tokens"] = max(pk["max_seq_tokens"], int(comp.max()))
         self._cs_host_s += _t.perf_counter() - t0; self._cs_host_steps += 1
+
+    def _cs_thr(self, rid) -> float:
+        t = self._cs_thr_cache.get(rid)
+        if t is None:
+            st = self.requests[rid]
+            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
+            c = float(ea["vs_threshold"]) if "vs_threshold" in ea else self.default_thr
+            if not 0.0 < c < 1.0:
+                raise ValueError(f"request {rid}: vs_threshold {c} outside (0, 1)")
+            t = self._cs_thr_cache[rid] = math.log(c / (1.0 - c))                 # the same expression coupled_set uses
+        return t
 
     def _cs_rows(self, n):
         g = self._cs_buf.gpu; N = self.max_num_reqs
@@ -811,7 +834,7 @@ class VocabVFDModelRunner(GPUModelRunner):
     def coupled_dump(self) -> dict:
         if self._cs is None:
             return {}
-        out = self._cs.dump()
+        out = self._cs.dump(); self._cs_thr_cache = {}
         for rid, r in out.items():
             r["preempted"] = self._cs_preempt.pop(rid, 0)
         self._cs_lastcomp = {}
@@ -1002,13 +1025,14 @@ class VocabVFDModelRunner(GPUModelRunner):
                 # None = the fork's "no first_eoi_tok found": its prompt mask is empty, but its decode-step hook
                 # (seq_len == 1) steers every generated token regardless -> steer from the end of the prompt.
                 start = int(st.num_prompt_tokens) if start is None else int(start)
-            elif self._aa_positions == "all":
+            elif self._aa_positions == "all" and not self._rp_need_start:
                 start = 0
             else:
                 raise ValueError(f"actadd positions=post_instruction but request {req_id} carries no "
                                  "extra_args['vs_actadd_start'] (the fork's first_eoi_tok); refusing to guess")
             r = (start, float(ea.get("vs_actadd_factor", self._aa_factor)))
-            if self.mode == "trunk" and r[1] != 0.0:
+            if self.mode == "trunk" and (self._cs_alphas or self._cs_cd or self._cs_aw or self._rp) and r[1] != 0.0 and not self._rp_identity_test:
+                # base's pass (or its replay): base's rows must be unsteered; a plain trunk run (no thresholds / stats / settings) is a method's own run
                 raise ValueError(f"trunk request {req_id} carries ActAdd factor {r[1]}: base's rows must be unsteered (steering runs as replay settings)")
             if len(self._aa_req_cache) > 65536:
                 self._aa_req_cache.clear()
@@ -1349,7 +1373,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             zc = orig(vh, *a, **kw).float().gather(1, idx)                # the full path's z, read at the candidates
         zc_all = zc                                                        # unmasked: ARGS scores candidates outside the deployed support
         zc = zc.masked_fill(~keep, float("inf"))                          # as apply_prefilter: outside the support = maximally unsafe
-        thr = self._threshold_logit
+        thr = self._cs_thr_buf.gpu[:R, None] if (self._cs is not None and self.mode == "filter") else self._threshold_logit
         safe = zc < thr                                                    # subset of keep
         ninf = torch.full_like(raw_c, float("-inf"))                     # (a python-scalar tensor would cost a host->device copy per step)
         big = torch.iinfo(torch.long).max
