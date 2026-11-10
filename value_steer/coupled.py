@@ -89,6 +89,7 @@ class CoupledState:
         self.args_w = torch.tensor(list(args_ws), dtype=torch.float32, device=device); self.W = int(self.args_w.numel())
         self.args_k = int(args_k)
         self.S = int(n_replay)                                                 # replay settings: model-changing methods scored in base's own step
+        self.rp_bad = torch.zeros((), dtype=torch.long, device=device)       # replay rows whose own token fell outside base's rebuilt support
         self.slot_of: dict[str, int] = {}
         self.cap = 0
         self._grow(1024)
@@ -169,6 +170,9 @@ class CoupledState:
         c = {k: getattr(self, k)[:n].cpu() for k in FIELDS}
         c.update({"p_" + k: getattr(self, "p_" + k)[:n].cpu() for k in FIELDS})
         out = {}
+        bad = int(self.rp_bad); self.rp_bad.zero_()
+        if bad:
+            raise RuntimeError(f"replay: {bad} rows had base's own token outside base's support rebuilt in the same step (warp mismatch)")
         for rid, s in self.slot_of.items():
             r = self._records(c, "", s); r["prev"] = self._records(c, "p_", s)
             out[rid] = r
@@ -286,19 +290,29 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     return y_col
 
 
-def replay_step(st: CoupledState, slots, valid, idx, keep, raw, T, y_col, mu_logp):
+def replay_step(st: CoupledState, slots, valid, idx, keep, raw, T, y_col, mu_logp, pi_logp=None):
     """one replay step: base's row is bit-identical to its recorded pass (the checksum proves it), and each model-changing setting s
     ran its own forward on the SAME prefix in the SAME step. mu_logp[s] [R, V] = log mu_s under the cell's law (temperature -> top-k ->
     top-p on the setting's own logits; -inf off its support). Accumulates Delta, log Lambda over pi's support, and genuine zeros."""
-    neg = torch.full_like(raw, float("-inf"), dtype=torch.float32)
-    logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)
     y_tok = idx.gather(1, y_col[:, None])                                               # [R,1]
-    lpy = logpi.gather(1, y_col[:, None]).squeeze(1).double()
+    if pi_logp is not None:
+        # base's law from base's own hidden rows through the very function that builds mu_s (same LM head, same warp, same reduction):
+        # a null setting then gives exactly 0, not reduction-order rounding. pi's support = where this is finite.
+        lpy = pi_logp.gather(1, y_tok).squeeze(1).double()
+        st.rp_bad += (valid & torch.isinf(lpy)).sum()                                  # must stay 0 (warp mismatch); read at dump, no sync here
+        supp = torch.isfinite(pi_logp)
+    else:
+        neg = torch.full_like(raw, float("-inf"), dtype=torch.float32)
+        logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)
+        lpy = logpi.gather(1, y_col[:, None]).squeeze(1).double()
     for j, mu in enumerate(mu_logp):
         lmy = mu.gather(1, y_tok).squeeze(1).double()
         zero = torch.isinf(lmy)
         d = lmy - lpy                                                                    # -inf at a genuine zero, and it stays -inf
-        L = torch.where(keep, mu.gather(1, idx) - logpi, torch.full_like(logpi, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
+        if pi_logp is not None:
+            L = torch.where(supp, mu - pi_logp, torch.full_like(pi_logp, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
+        else:
+            L = torch.where(keep, mu.gather(1, idx) - logpi, torch.full_like(logpi, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
         st.rp_d[slots, j] = st.rp_d[slots, j] + torch.where(valid, d, torch.zeros_like(d))
         st.rp_L[slots, j] = st.rp_L[slots, j] + torch.where(valid, L, torch.zeros_like(L))
         st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).long()

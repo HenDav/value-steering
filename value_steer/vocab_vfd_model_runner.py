@@ -644,7 +644,8 @@ class VocabVFDModelRunner(GPUModelRunner):
                     hs = self._rp_h; self._rp_h = None
                     if hs is None or len(hs) != len(self._rp):
                         raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
-                    C.replay_step(self._cs, slots, valid, idx, keep, raw, T, col, [self._rp_logp(h) for h in hs])
+                    h0 = self._rp_h0; self._rp_h0 = None
+                    C.replay_step(self._cs, slots, valid, idx, keep, raw, T, col, [self._rp_logp(h) for h in hs], pi_logp=self._rp_logp(h0))
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
             return idx.gather(1, col[:, None]).squeeze(1), None
@@ -1080,6 +1081,7 @@ class VocabVFDModelRunner(GPUModelRunner):
                 # replay: base | setting_1 | ... ; the settings' rows are kept for the sampler step, base continues as usual
                 self._rp_h = [hidden_states[..., Hd * (j + 1):Hd * (j + 2)].contiguous() for j in range(len(self._rp))]
                 hidden_states = hidden_states[..., :Hd].contiguous()
+                self._rp_h0 = hidden_states                                # base's rows: its law is rebuilt by the SAME function as mu_s
             logits = orig(hidden_states, *a, **kw)
             self._pen_applied = False
             try:
