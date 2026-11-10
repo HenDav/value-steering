@@ -53,20 +53,6 @@ def test_gumbel_max_samples_softmax():
     assert chi2 < 40, chi2                                            # df = 11; 40 is p ~ 3e-5
 
 
-def test_sample_full_matches_candidate_path():
-    torch.manual_seed(1)
-    R, V = 64, 500
-    logits = torch.randn(R, V)
-    keep_n = 30
-    top = logits.topk(keep_n, dim=1).indices
-    masked = torch.full_like(logits, float("-inf")).scatter(1, top, logits.gather(1, top))
-    keys = _keys(R, pos0=3)
-    full = C.sample_full(masked, keys)
-    idx = top[:, torch.randperm(keep_n)]                              # any candidate order
-    col = C.argmax_min_id(masked.gather(1, idx) + C.gumbel(keys, idx), idx)
-    assert torch.equal(idx.gather(1, col[:, None]).squeeze(1), full)
-
-
 def _case(R=256, M=24, seed=2):
     g = torch.Generator().manual_seed(seed)
     idx = torch.stack([torch.randperm(1000, generator=g)[:M] for _ in range(R)])
@@ -107,9 +93,9 @@ def test_trunk_decisions_equal_the_filters_own_sample():
     for a, t in enumerate(thr):
         fin, _ = _filter_final(raw, keep, zc, t, T, idx)
         own = C.argmax_min_id(fin + g, idx)                           # what QFD's own run samples under the same noise
-        forked = ~st.coupled[slots, a]
+        forked = st.coupled[slots, a] < 0.5
         assert torch.equal(forked, own != y_col)
-        assert torch.equal(st.fork_tok[slots, a][forked], idx.gather(1, own[:, None]).squeeze(1)[forked])
+        assert torch.equal(st.fork_tok[slots, a][forked].long(), idx.gather(1, own[:, None]).squeeze(1)[forked])
         # a filter keeps base's token iff that token survives (or is the forced fallback)
         safe = zc < t
         surv_y = safe.gather(1, y_col[:, None]).squeeze(1)
@@ -124,7 +110,7 @@ def test_trunk_decisions_equal_the_filters_own_sample():
         got = st.lmu[slots, a] - st.lpi[slots]
         assert torch.allclose(got[kept & ~nosurv], want[kept & ~nosurv], atol=1e-5)
     # one more step: forked alphas stay forked and stop accumulating
-    before = st.lmu[slots].clone(); fk = ~st.coupled[slots]
+    before = st.lmu[slots].clone(); fk = st.coupled[slots] < 0.5
     C.trunk_step(st, slots, valid, torch.ones(R, dtype=torch.long), idx, keep, zc, raw, T, base_final, C.gumbel(_keys(R, pos0=12), idx))
     assert torch.equal(st.lmu[slots][fk], before[fk])
     assert bool((st.fork_gen[slots][fk] == 0).all())
@@ -137,7 +123,7 @@ def test_invalid_rows_do_not_touch_state():
     base_final = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
     C.trunk_step(st, slots, torch.zeros(8, dtype=torch.bool), torch.zeros(8, dtype=torch.long), idx, keep, zc, raw, 1.0, base_final,
                  C.gumbel(_keys(8), idx))
-    assert bool(st.coupled[slots].all()) and float(st.lpi[slots].abs().sum()) == 0.0 and int(st.nsteps[slots].sum()) == 0
+    assert bool((st.coupled[slots] > 0.5).all()) and float(st.lpi[slots].abs().sum()) == 0.0 and int(st.nsteps[slots].sum()) == 0
 
 
 def test_dump_and_reset():
@@ -155,10 +141,9 @@ def test_prev_is_the_state_before_the_latest_step_and_resolve_picks_it():
     valid = torch.ones(32, dtype=torch.bool)
     fin = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
     C.trunk_step(st, slots, valid, torch.zeros(32, dtype=torch.long), idx, keep, zc, raw, 1.0, fin, C.gumbel(_keys(32, pos0=1), idx))
-    after1 = {k: getattr(st, k)[slots].clone() for k in C.FIELDS}
+    after1 = (st.F[slots].clone(), st.chk[slots].clone())
     C.trunk_step(st, slots, valid, torch.ones(32, dtype=torch.long), idx, keep, zc, raw, 1.0, fin, C.gumbel(_keys(32, pos0=2), idx))
-    for k in C.FIELDS:
-        assert torch.equal(getattr(st, "p_" + k)[slots], after1[k]), k
+    assert torch.equal(st.pF[slots], after1[0]) and torch.equal(st.p_chk[slots], after1[1])
     d = st.dump()
     r = d["r0"]
     assert r["steps"] == 2 and r["prev"]["steps"] == 1

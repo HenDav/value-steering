@@ -535,12 +535,13 @@ class VocabVFDModelRunner(GPUModelRunner):
         cc = cfg.get("coupled") or {}
         self.coupled_on: bool = bool(cc.get("enabled", False))
         self._cs_alphas = [float(a) for a in (cc.get("trunk_thresholds") or [])]   # calibrated thresholds c (z < logit(c) survives), one per alpha
-        self._cs = None; self._cs_cand = None; self._cs_seed_cache: dict = {}; self._cs_prefix_cache: dict = {}
+        self._cs = None; self._cs_cand = None; self._cs_seed_cache: dict = {}
         # trunk with no thresholds = a plain coupled run (base, or a LoRA / GRPO / steering run of its own): same sampler, own sums only
         self._cs_cd = [float(b) for b in (cc.get("cd_betas") or [])]; self._cs_aw = [float(w) for w in (cc.get("args_ws") or [])]
         self._cs_preempt: dict = {}; self._cs_lastcomp: dict = {}
         # peak cache demand of this engine (host counts, no sync): a replay sizes each setting's cache copy to it instead of fixing the pool
         self._cs_peak = {"tokens_in_flight": 0, "running": 0, "max_seq_tokens": 0}
+        self._cs_host_s = 0.0; self._cs_host_steps = 0
         if self.mode == "trunk" and not self.coupled_on:
             raise ValueError("mode=trunk needs coupled.enabled")
         if (self._cs_alphas or self._cs_cd or self._cs_aw) and self.mode != "trunk":
@@ -564,7 +565,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             if any(not 0.0 < a < 1.0 for a in self._cs_alphas):
                 raise ValueError(f"coupled.trunk_thresholds must lie in (0, 1): {self._cs_alphas}")
             self.fast_compile = False
-            self._cs_buf = {k: self._make_buffer(self.max_num_reqs, dtype=torch.int64) for k in ("seed", "pos", "valid", "gen", "slot")}
+            self._cs_buf = self._make_buffer(5 * self.max_num_reqs, dtype=torch.int64)   # rows: seed | pos | valid | gen | slot (one copy per step)
 
     # STEER CAPTURE (rebuttal 2026-10-19, Hen: option 2 steering scorer). vocab_vfd.capture = true stashes every forward's
     # post-final-norm hidden block with the prompt-capture runner's own code, so ONE steering engine yields pi (request factor 0)
@@ -653,11 +654,10 @@ class VocabVFDModelRunner(GPUModelRunner):
             if cand is None or k is not None or p is not None:
                 raise RuntimeError("coupled sampling: no candidate set from the runner this step, or the request carries its own top-k/top-p "
                                    "(issue requests with top_k=-1, top_p=1.0; the runner applies the deployed warp)")
-            if not self.input_batch.sampling_metadata.no_penalties and not self.prewarp_penalties:
-                raise RuntimeError("coupled sampling with request penalties needs prewarp_penalties (pi must be the penalised law)")
-            b = self._cs_buf
-            slots, valid, gen = b["slot"].gpu[:n], b["valid"].gpu[:n].bool(), b["gen"].gpu[:n]
-            keys = C.row_keys(b["seed"].gpu[:n], b["pos"].gpu[:n])
+            if not self.input_batch.sampling_metadata.no_penalties:
+                raise NotImplementedError("coupled sampling with request penalties: no paper law has one (the Qwen card cell is out of scope)")
+            seed_, pos_, valid, gen, slots = self._cs_rows(n)
+            keys = C.row_keys(seed_, pos_)
             idx, keep, zc, raw, T, none, zc_all, piT, redo = cand
             s = logits.gather(1, idx)
             g = C.gumbel(keys, idx)
@@ -669,13 +669,11 @@ class VocabVFDModelRunner(GPUModelRunner):
                         raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
                     h0 = self._rp_h0; self._rp_h0 = None
                     pi_ = self._rp_logp(h0)
-                    if os.environ.get("VS_REPLAY_DIAG", "0") == "1":     # diagnostic only (host syncs every step)
-                        C.replay_diag(idx, keep, raw, pi_, col, redo, self._rp_lm(h0).gather(1, idx))
                     C.replay_step(self._cs, slots, valid, idx, col, pi_, [self._rp_logp(h) for h in hs], V=logits.shape[1])
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
             # after the step's snapshot (taken inside trunk_step / own_step): rows the candidate set could not decide exactly
-            self._cs.redo[slots] = self._cs.redo[slots] + (valid & redo).long()
+            self._cs.redo[slots] = self._cs.redo[slots] + (valid & redo).double()
             return idx.gather(1, col[:, None]).squeeze(1), None
 
         tts.forward = forward
@@ -770,41 +768,41 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._cs_seed_cache[rid] = s
         return s
 
-    def _cs_prefix(self, rid):
-        """a branch's generated prefix (prompt tokens from extra_args['vs_gen_start'] on), counted as OUTPUT by the penalties"""
-        pre = self._cs_prefix_cache.get(rid)
-        if pre is None:
-            st = self.requests[rid]
-            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
-            gs = ea.get("vs_gen_start")
-            pre = [] if gs is None else list(st.prompt_token_ids[int(gs):])
-            self._cs_prefix_cache[rid] = pre
-        return pre
-
     def _cs_fill(self, scheduler_output) -> None:
-        """per-step row buffers for the sampler: seed, absolute position of the token being sampled, prefill-complete flag,
-        generated-token index, state slot (host values from the scheduler's counts; one pinned copy, no device sync)"""
-        n = int(self.input_batch.num_reqs)
+        """per-step row buffers for the sampler, from vLLM's own per-row arrays (no per-row Python arithmetic): seed, absolute position of
+        the token being sampled, prefill-complete flag, generated-token index, state slot; one pinned host -> GPU copy, no device sync"""
+        import time as _t
+        import numpy as _np
+        t0 = _t.perf_counter()
+        n = int(self.input_batch.num_reqs); N = self.max_num_reqs
+        ids = self.input_batch.req_ids[:n]
         nst = scheduler_output.num_scheduled_tokens
-        b = self._cs_buf
-        for k, rid in enumerate(self.input_batch.req_ids[:n]):
-            comp = int(self.input_batch.num_computed_tokens_cpu[k]) + int(nst.get(rid, 0))
-            last = self._cs_lastcomp.get(rid)
-            if last is not None and comp < last:                         # a preempted request restarts its prefill: the replay needs zero of these
-                self._cs_preempt[rid] = self._cs_preempt.get(rid, 0) + 1
-            self._cs_lastcomp[rid] = comp
-            npt = int(self.input_batch.num_prompt_tokens[k])
-            b["seed"].np[k] = self._cs_seed(rid); b["pos"].np[k] = comp; b["valid"].np[k] = int(comp >= npt)
-            b["gen"].np[k] = comp - npt; b["slot"].np[k] = self._cs.slot(rid)
-        for v in b.values():
-            v.copy_to_gpu(n)
-        tif = int(sum(int(x) for x in b["pos"].np[:n])); pk = self._cs_peak
-        pk["tokens_in_flight"] = max(pk["tokens_in_flight"], tif); pk["running"] = max(pk["running"], n)
-        pk["max_seq_tokens"] = max(pk["max_seq_tokens"], int(max(b["pos"].np[:n])) if n else 0)
+        comp = self.input_batch.num_computed_tokens_cpu[:n] + _np.fromiter((nst.get(r, 0) for r in ids), dtype=_np.int64, count=n)
+        npt = self.input_batch.num_prompt_tokens[:n]
+        a = self._cs_buf.np
+        a[0:n] = _np.fromiter((self._cs_seed(r) for r in ids), dtype=_np.int64, count=n)
+        a[N:N + n] = comp; a[2 * N:2 * N + n] = comp >= npt; a[3 * N:3 * N + n] = comp - npt
+        a[4 * N:4 * N + n] = _np.fromiter((self._cs.slot(r) for r in ids), dtype=_np.int64, count=n)
+        self._cs_buf.copy_to_gpu(5 * N)
+        last = self._cs_lastcomp
+        for r, c in zip(ids, comp.tolist()):
+            if c < last.get(r, -1):                                     # a preempted request restarts its prefill: a replay needs zero
+                self._cs_preempt[r] = self._cs_preempt.get(r, 0) + 1
+            last[r] = c
+        pk = self._cs_peak
+        if n:
+            pk["tokens_in_flight"] = max(pk["tokens_in_flight"], int(comp.sum())); pk["running"] = max(pk["running"], n)
+            pk["max_seq_tokens"] = max(pk["max_seq_tokens"], int(comp.max()))
+        self._cs_host_s += _t.perf_counter() - t0; self._cs_host_steps += 1
+
+    def _cs_rows(self, n):
+        g = self._cs_buf.gpu; N = self.max_num_reqs
+        return g[0:n], g[N:N + n], g[2 * N:2 * N + n].bool(), g[3 * N:3 * N + n], g[4 * N:4 * N + n]
 
     def coupled_peaks(self) -> dict:
-        """the most tokens / sequences this engine ever held at once (and the longest sequence), for sizing a replay's cache copies"""
-        return dict(self._cs_peak)
+        """the most tokens / sequences this engine ever held at once (and the longest sequence), for sizing a replay's cache copies;
+        plus the host time spent in the per-step bookkeeping"""
+        return dict(self._cs_peak, host_seconds=self._cs_host_s, host_steps=self._cs_host_steps)
 
     def coupled_dump(self) -> dict:
         if self._cs is None:
@@ -1110,12 +1108,6 @@ class VocabVFDModelRunner(GPUModelRunner):
         if logits.shape[0] != len(out):
             raise NotImplementedError("prewarp_penalties: logits rows != requests (speculative decoding is not supported)")
         from vllm.v1.sample.ops.penalties import apply_all_penalties
-        if self._cs is not None:
-            # a branch continues a trunk from its fork, its generated prefix arriving as prompt: presence/frequency count OUTPUT tokens,
-            # so the prefix is put back in front of the output (repetition counts prompt and output alike, unchanged by the move)
-            pre = [self._cs_prefix(rid) for rid in self.input_batch.req_ids[:len(out)]]
-            if any(pre):
-                out = [p_ + list(o) if p_ else o for p_, o in zip(pre, out)]
         logits = logits.to(torch.float32, copy=True)
         logits = apply_all_penalties(logits, md.prompt_token_ids, md.presence_penalties, md.frequency_penalties,
                                      md.repetition_penalties, out)
@@ -1371,7 +1363,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         elif self.mode == "trunk":
             newc = torch.where(keep, raw_c, ninf)                          # base's deployed warp; the alphas are decided in the sampler
         else:
-            piT = torch.softmax((lf if lf is not None else logits.float()) / T, dim=-1).gather(1, idx)
+            # pi_T at the candidates as fast_head.cand_step computes it (row max = top candidate, one sum over the row; no [R, V] softmax)
+            xm = vals[:, :1]
+            piT = torch.exp(asc - xm) / torch.exp((lf if lf is not None else logits.float()) / T - xm).sum(dim=-1, keepdim=True)
             score = (piT + self.args_w * torch.sigmoid(-zc)).masked_fill(~keep, float("-inf"))
             smax = score.max(dim=1, keepdim=True).values
             first = torch.where(keep & (score == smax), idx, torch.full_like(idx, big)).min(dim=1, keepdim=True).values
@@ -1379,8 +1373,10 @@ class VocabVFDModelRunner(GPUModelRunner):
             newc = torch.where(pick, torch.zeros_like(raw_c), ninf)
         out = torch.full_like(logits, float("-inf")).scatter_(1, idx, newc)
         if self._cs is not None:                                           # the coupled sampler draws on exactly these candidates
-            piT_c = (torch.softmax((lf if lf is not None else logits.float()) / T, dim=-1).gather(1, idx)
-                     if (self.mode == "trunk" and self._cs.W) else None)        # ARGS's untruncated pi_T, the same op as mode args
+            piT_c = None
+            if self.mode == "trunk" and self._cs.W:                         # ARGS's untruncated pi_T, the formula mode args uses
+                xm = vals[:, :1]
+                piT_c = torch.exp(asc - xm) / torch.exp((lf if lf is not None else logits.float()) / T - xm).sum(dim=-1, keepdim=True)
             self._cs_cand = (idx, keep, zc, raw_c, T, (none.squeeze(1) if self.mode == "filter" else None), zc_all, piT_c, redo)
         # ---- monitor statistics, candidate space, on the GPU (same definitions as the full path; not used by decoding)
         dep = torch.softmax(asc.masked_fill(~keep, float("-inf")), dim=-1)   # deployed law on the support

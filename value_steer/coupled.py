@@ -20,8 +20,6 @@ from __future__ import annotations
 import torch
 
 M32 = 0xFFFFFFFF
-FIELDS = ("coupled", "fork_gen", "fork_tok", "lmu", "lpi_at_fork", "fork_lmu_tok", "fork_lpi_tok", "lpi", "own_lmu", "nfb", "nsteps",
-          "chk", "cd_d", "cd_L", "ar_d", "ar_L", "rp_d", "rp_L", "rp_z", "redo", "rp_redo")
 
 
 def _fmix32(x: torch.Tensor) -> torch.Tensor:
@@ -66,22 +64,10 @@ def argmax_min_id(s: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     return (ids == first).to(torch.int8).argmax(dim=1)
 
 
-def sample_full(logits: torch.Tensor, keys: torch.Tensor, chunk_elems: int = 1 << 25) -> torch.Tensor:
-    """Gumbel-max over the whole vocabulary (runs without the runner's candidate set), in row chunks; ties -> smallest id"""
-    R, V = logits.shape
-    out = torch.empty(R, dtype=torch.long, device=logits.device)
-    rows = max(1, chunk_elems // V)
-    ar = torch.arange(V, device=logits.device, dtype=torch.long)
-    for r0 in range(0, R, rows):
-        r1 = min(R, r0 + rows)
-        ids = ar.unsqueeze(0).expand(r1 - r0, V)
-        s = logits[r0:r1].float() + gumbel(keys[r0:r1], ids)
-        out[r0:r1] = s.argmax(dim=1)          # torch returns the first maximum = the smallest token id
-    return out
-
-
 class CoupledState:
-    """per-request statistics, kept on the GPU in slots that are never reused within an engine's life (dumped, then cleared)"""
+    """per-request statistics on the GPU, in slots that are never reused within an engine's life (dumped, then cleared).
+    PACKED: every field is a column (or column block) of ONE float64 matrix F (counts, flags and token ids are exact in float64), plus the
+    int64 logits checksum; the named attributes are views into F. The per-step snapshot of the pre-step state is therefore two copies."""
 
     def __init__(self, device, alphas_logit, cd_betas=(), args_ws=(), args_k=10, n_replay=0):
         self.device = device
@@ -93,55 +79,39 @@ class CoupledState:
         self.args_k = int(args_k)
         self.S = int(n_replay)                                                 # replay settings: model-changing methods scored in base's own step
         self.rp_bad = torch.zeros((), dtype=torch.long, device=device)       # replay rows whose own token fell outside base's rebuilt support
-        self.strict_support = True; self.last_support_violations = 0             # diagnostics may set strict_support False to read the count
         self.samp_bad = torch.zeros((), dtype=torch.long, device=device)     # sampled tokens outside the support they were drawn from: always 0
+        # column layout: (name, width, initial value)
+        A, B, W, S = max(self.A, 1), max(self.B, 1), max(self.W, 1), max(self.S, 1)
+        self._layout = [("lpi", 1, 0.0), ("own_lmu", 1, 0.0), ("nfb", 1, 0.0), ("nsteps", 1, 0.0), ("redo", 1, 0.0),
+                        ("coupled", A, 1.0), ("fork_gen", A, -1.0), ("fork_tok", A, -1.0), ("lmu", A, 0.0), ("lpi_at_fork", A, 0.0),
+                        ("fork_lmu_tok", A, 0.0), ("fork_lpi_tok", A, 0.0),
+                        ("cd_d", B, 0.0), ("cd_L", B, 0.0), ("ar_d", W, 0.0), ("ar_L", W, 0.0),
+                        ("rp_d", S, 0.0), ("rp_L", S, 0.0), ("rp_z", S, 0.0), ("rp_redo", S, 0.0)]
+        self.C = sum(w for _, w, _ in self._layout)
         self.slot_of: dict[str, int] = {}
-        self.cap = 0
+        self.F = None; self.cap = 0
         self._grow(1024)
 
+    def _views(self, F, prefix=""):
+        c = 0
+        for name, w, _ in self._layout:
+            setattr(self, prefix + name, F[:, c] if w == 1 and name in ("lpi", "own_lmu", "nfb", "nsteps", "redo") else F[:, c:c + w])
+            c += w
+
     def _grow(self, n):
-        d, A = self.device, max(self.A, 1)
-        def g(old, shape, fill, dtype):
-            t = torch.full(shape, fill, dtype=dtype, device=d)
-            if old is not None:
-                t[: old.shape[0]] = old
-            return t
-        o = self.__dict__
-        self.coupled = g(o.get("coupled"), (n, A), True, torch.bool)
-        self.fork_gen = g(o.get("fork_gen"), (n, A), -1, torch.long)
-        self.fork_tok = g(o.get("fork_tok"), (n, A), -1, torch.long)
-        self.lmu = g(o.get("lmu"), (n, A), 0.0, torch.float64)            # sum log mu_alpha(y_base) while coupled
-        self.lpi_at_fork = g(o.get("lpi_at_fork"), (n, A), 0.0, torch.float64)
-        self.fork_lmu_tok = g(o.get("fork_lmu_tok"), (n, A), 0.0, torch.float64)
-        self.fork_lpi_tok = g(o.get("fork_lpi_tok"), (n, A), 0.0, torch.float64)
-        self.lpi = g(o.get("lpi"), (n,), 0.0, torch.float64)                # sum log pi at the request's own tokens
-        self.own_lmu = g(o.get("own_lmu"), (n,), 0.0, torch.float64)        # sum log mu at the request's own tokens (filter mode)
-        self.nfb = g(o.get("nfb"), (n,), 0, torch.long)                     # own steps that took the no-survivor fallback
-        self.nsteps = g(o.get("nsteps"), (n,), 0, torch.long)
-        self.chk = g(o.get("chk"), (n,), 0, torch.long)                       # running hash of base's final logits at its candidates (replay check)
-        B, W = max(self.B, 1), max(self.W, 1)
-        self.cd_d = g(o.get("cd_d"), (n, B), 0.0, torch.float64)              # Delta = sum log mu_beta(y) - log pi(y) along base's tokens
-        self.cd_L = g(o.get("cd_L"), (n, B), 0.0, torch.float64)              # sum log Lambda_t, Lambda_t = max(1, max_supp mu/pi)
-        self.ar_d = g(o.get("ar_d"), (n, W), 0.0, torch.float64)              # the same for ARGS (-inf once base leaves the greedy path)
-        self.ar_L = g(o.get("ar_L"), (n, W), 0.0, torch.float64)              # (+inf when ARGS picks a token outside pi's support)
-        S = max(self.S, 1)
-        self.rp_d = g(o.get("rp_d"), (n, S), 0.0, torch.float64)              # replay: sum log mu_s(y) - log pi(y) (-inf after a genuine zero)
-        self.rp_L = g(o.get("rp_L"), (n, S), 0.0, torch.float64)              # replay: sum log Lambda_t over pi's support
-        self.rp_z = g(o.get("rp_z"), (n, S), 0, torch.long)                   # replay: base tokens outside mu_s's support (genuine zeros)
-        self.redo = g(o.get("redo"), (n,), 0, torch.long)                     # own steps whose nucleus the candidate set could not decide
-        self.rp_redo = g(o.get("rp_redo"), (n, S), 0, torch.long)             # the same for each replay setting's law
-        # each request's state BEFORE its latest step: with async scheduling vLLM runs one more step after a request's final token and
-        # discards that token, so the driver reads `prev` whenever the recorded steps exceed the request's real length by one
-        for k in FIELDS:
-            setattr(self, "p_" + k, g(o.get("p_" + k), tuple(getattr(self, k).shape), 0, getattr(self, k).dtype))
+        init = torch.cat([torch.full((w,), v, dtype=torch.float64) for _, w, v in self._layout]).to(self.device)
+        F = init.repeat(n, 1); pF = init.repeat(n, 1)
+        chk = torch.zeros(n, dtype=torch.long, device=self.device); pchk = torch.zeros(n, dtype=torch.long, device=self.device)
+        if self.F is not None:
+            m = self.F.shape[0]; F[:m] = self.F; pF[:m] = self.pF; chk[:m] = self.chk; pchk[:m] = self.p_chk
+        self.F, self.pF, self.chk, self.p_chk = F, pF, chk, pchk
+        self._views(F); self._views(pF, "p_")
         self.cap = n
 
     def snapshot(self, slots, valid):
-        """keep the pre-step state of this step's valid rows (called before every update)"""
-        for k in FIELDS:
-            cur, prev = getattr(self, k), getattr(self, "p_" + k)
-            v = valid.view(-1, *([1] * (cur.dim() - 1)))
-            prev[slots] = torch.where(v, cur[slots], prev[slots])
+        """keep the pre-step state of this step's valid rows (called before every update): two copies, F and the checksum"""
+        self.pF[slots] = torch.where(valid.unsqueeze(1), self.F[slots], self.pF[slots])
+        self.p_chk[slots] = torch.where(valid, self.chk[slots], self.p_chk[slots])
 
     def slot(self, rid: str) -> int:
         s = self.slot_of.get(rid)
@@ -152,21 +122,23 @@ class CoupledState:
             self.slot_of[rid] = s
         return s
 
-    def _records(self, c, prefix, s):
-        r = {"lpi": float(c[prefix + "lpi"][s]), "own_lmu": float(c[prefix + "own_lmu"][s]), "n_fallback": int(c[prefix + "nfb"][s]),
-             "steps": int(c[prefix + "nsteps"][s]), "chk": int(c[prefix + "chk"][s]), "redo_steps": int(c[prefix + "redo"][s])}
+    def _records(self, F, chk, s):
+        col = {}; c = 0
+        for name, w, _ in self._layout:
+            col[name] = F[s, c:c + w].tolist(); c += w
+        r = {"lpi": col["lpi"][0], "own_lmu": col["own_lmu"][0], "n_fallback": int(col["nfb"][0]), "steps": int(col["nsteps"][0]),
+             "chk": int(chk[s]), "redo_steps": int(col["redo"][0])}
         if self.B:
-            r["cd"] = [{"d": float(c[prefix + "cd_d"][s, b]), "L": float(c[prefix + "cd_L"][s, b])} for b in range(self.B)]
+            r["cd"] = [{"d": col["cd_d"][b], "L": col["cd_L"][b]} for b in range(self.B)]
         if self.S:
-            r["replay"] = [{"d": float(c[prefix + "rp_d"][s, j]), "L": float(c[prefix + "rp_L"][s, j]), "zeros": int(c[prefix + "rp_z"][s, j]),
-                            "redo_steps": int(c[prefix + "rp_redo"][s, j])} for j in range(self.S)]
+            r["replay"] = [{"d": col["rp_d"][j], "L": col["rp_L"][j], "zeros": int(col["rp_z"][j]), "redo_steps": int(col["rp_redo"][j])}
+                           for j in range(self.S)]
         if self.W:
-            r["args"] = [{"d": float(c[prefix + "ar_d"][s, w]), "L": float(c[prefix + "ar_L"][s, w])} for w in range(self.W)]
+            r["args"] = [{"d": col["ar_d"][w], "L": col["ar_L"][w]} for w in range(self.W)]
         if self.A:
-            r["alpha"] = [{"forked": not bool(c[prefix + "coupled"][s, a]), "fork_gen": int(c[prefix + "fork_gen"][s, a]),
-                           "fork_tok": int(c[prefix + "fork_tok"][s, a]), "lmu": float(c[prefix + "lmu"][s, a]),
-                           "lpi_at_fork": float(c[prefix + "lpi_at_fork"][s, a]), "fork_lmu_tok": float(c[prefix + "fork_lmu_tok"][s, a]),
-                           "fork_lpi_tok": float(c[prefix + "fork_lpi_tok"][s, a])} for a in range(self.A)]
+            r["alpha"] = [{"forked": col["coupled"][a] < 0.5, "fork_gen": int(col["fork_gen"][a]), "fork_tok": int(col["fork_tok"][a]),
+                           "lmu": col["lmu"][a], "lpi_at_fork": col["lpi_at_fork"][a], "fork_lmu_tok": col["fork_lmu_tok"][a],
+                           "fork_lpi_tok": col["fork_lpi_tok"][a]} for a in range(self.A)]
         return r
 
     def dump(self) -> dict:
@@ -174,22 +146,18 @@ class CoupledState:
         n = len(self.slot_of)
         if n == 0:
             return {}
-        c = {k: getattr(self, k)[:n].cpu() for k in FIELDS}
-        c.update({"p_" + k: getattr(self, "p_" + k)[:n].cpu() for k in FIELDS})
-        out = {}
         sb = int(self.samp_bad); self.samp_bad.zero_()
         if sb:
             raise RuntimeError(f"coupled sampler: {sb} sampled tokens lay outside the support they were drawn from (the sampler is wrong)")
         bad = int(self.rp_bad); self.rp_bad.zero_()
-        if bad and self.strict_support:
+        if bad:
             raise RuntimeError(f"replay: {bad} rows had base's own token outside base's support rebuilt in the same step (warp mismatch)")
-        self.last_support_violations = bad
+        F, pF, chk, pchk = self.F[:n].cpu(), self.pF[:n].cpu(), self.chk[:n].cpu(), self.p_chk[:n].cpu()
+        out = {}
         for rid, s in self.slot_of.items():
-            r = self._records(c, "", s); r["prev"] = self._records(c, "p_", s)
+            r = self._records(F, chk, s); r["prev"] = self._records(pF, pchk, s)
             out[rid] = r
-        self.slot_of = {}
-        for k in FIELDS:
-            self.__dict__.pop(k); self.__dict__.pop("p_" + k)
+        self.slot_of = {}; self.F = None
         self._grow(1024)
         return out
 
@@ -288,36 +256,18 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     lpi_t = logpi.gather(1, tok_col).double()
     lpi_y = logpi.gather(1, y_col[:, None]).squeeze(1).double()                         # [R]
     v = valid.unsqueeze(1)
-    c = st.coupled[slots]
+    c = st.coupled[slots] > 0.5
     fork = c & ~same & v
     stay = c & same & v
     st.lmu[slots] = st.lmu[slots] + torch.where(stay, lmu_y, torch.zeros_like(lmu_y))
-    st.fork_gen[slots] = torch.where(fork, gen.unsqueeze(1).expand_as(fork), st.fork_gen[slots])
-    st.fork_tok[slots] = torch.where(fork, idx.gather(1, tok_col), st.fork_tok[slots])
+    st.fork_gen[slots] = torch.where(fork, gen.unsqueeze(1).expand_as(fork).double(), st.fork_gen[slots])
+    st.fork_tok[slots] = torch.where(fork, idx.gather(1, tok_col).double(), st.fork_tok[slots])
     st.lpi_at_fork[slots] = torch.where(fork, st.lpi[slots].unsqueeze(1).expand_as(fork), st.lpi_at_fork[slots])
     st.fork_lmu_tok[slots] = torch.where(fork, lmu_t, st.fork_lmu_tok[slots])
     st.fork_lpi_tok[slots] = torch.where(fork, lpi_t, st.fork_lpi_tok[slots])
-    st.coupled[slots] = c & ~fork
+    st.coupled[slots] = (c & ~fork).double()
     _own_update(st, slots, valid, lpi_y, None, None)
     return y_col
-
-
-DIAG = {"rows": 0, "set_diff": 0, "keep_diff": 0, "viol": 0, "viol_set_diff": 0, "viol_keep_diff": 0, "viol_redo": 0, "logit_diff_rows": 0}
-
-
-def replay_diag(idx, keep, raw, pi, y_col, redo, raw_reb):
-    """DIAGNOSTIC ONLY (syncs): compare the trunk's candidate law with its rebuild from the same hidden rows"""
-    pidx, plogp, _ = pi
-    a = torch.sort(torch.where(keep, idx, -1), 1).values; b = torch.sort(torch.where(torch.isfinite(plogp), pidx, -1), 1).values
-    sd = (torch.sort(idx, 1).values != torch.sort(pidx, 1).values).any(1); kd = (a != b).any(1)
-    y_tok = idx.gather(1, y_col[:, None]); viol = ~((pidx == y_tok) & torch.isfinite(plogp)).any(1)
-    DIAG["rows"] += int(idx.shape[0]); DIAG["set_diff"] += int(sd.sum()); DIAG["keep_diff"] += int(kd.sum()); DIAG["viol"] += int(viol.sum())
-    DIAG["viol_set_diff"] += int((viol & sd).sum()); DIAG["viol_keep_diff"] += int((viol & kd).sum()); DIAG["viol_redo"] += int((viol & redo).sum())
-    DIAG["logit_diff_rows"] += int((raw_reb != raw).any(1).sum())
-    for r in torch.nonzero(viol).flatten().tolist()[:6]:
-        DIAG.setdefault("viol_rows", []).append({"n_keep": int(keep[r].sum()), "nan_raw": int(torch.isnan(raw[r].float()).sum()),
-            "inf_raw": int(torch.isinf(raw[r].float()).sum()), "y_col": int(y_col[r]), "y_in_keep": bool(keep[r, int(y_col[r])]),
-            "raw_y": float(raw[r, int(y_col[r])].float()), "raw_max": float(raw[r].float().max()), "redo": bool(redo[r])})
 
 
 def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
@@ -339,8 +289,8 @@ def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
         L = torch.where(supp, full.gather(1, pidx) - plogp, torch.full_like(plogp, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
         st.rp_d[slots, j] = st.rp_d[slots, j] + torch.where(valid, d, torch.zeros_like(d))
         st.rp_L[slots, j] = st.rp_L[slots, j] + torch.where(valid, L, torch.zeros_like(L))
-        st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).long()
-        st.rp_redo[slots, j] = st.rp_redo[slots, j] + (valid & mredo).long()
+        st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).double()
+        st.rp_redo[slots, j] = st.rp_redo[slots, j] + (valid & mredo).double()
 
 
 def own_step(st: CoupledState, slots, valid, idx, keep, raw, T, s_final, g, fallback_rows=None):
@@ -362,5 +312,5 @@ def _own_update(st, slots, valid, lpi, lmu, fb):
     if lmu is not None:
         st.own_lmu[slots] = st.own_lmu[slots] + torch.where(valid, lmu, z)
     if fb is not None:
-        st.nfb[slots] = st.nfb[slots] + (valid & fb).long()
-    st.nsteps[slots] = st.nsteps[slots] + valid.long()
+        st.nfb[slots] = st.nfb[slots] + (valid & fb).double()
+    st.nsteps[slots] = st.nsteps[slots] + valid.double()
