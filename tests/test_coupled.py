@@ -232,10 +232,13 @@ def test_replay_step_null_is_exact_and_zeros_are_counted():
     slots = torch.tensor([st.slot(f"r{i}") for i in range(32)]); valid = torch.ones(32, dtype=torch.bool)
     fin = torch.where(keep, raw / T, torch.full_like(raw, float("-inf")))
     y_col = C.argmax_min_id(fin + C.gumbel(_keys(32), idx), idx)
-    logpi_c = torch.log_softmax(fin, 1)
-    null = torch.full((32, V), float("-inf")).scatter(1, idx, logpi_c)      # mu = pi exactly
-    other = null.clone(); other.scatter_(1, idx.gather(1, y_col[:, None]), float("-inf"))   # mu drops base's token everywhere
-    other = torch.log_softmax(other, 1)
-    C.replay_step(st, slots, valid, idx, keep, raw, T, y_col, [null, other])
+    logp = torch.log_softmax(fin, 1); noredo = torch.zeros(32, dtype=torch.bool)
+    pi = (idx, logp, noredo)
+    perm = torch.randperm(24)
+    null = (idx[:, perm], logp[:, perm], noredo)                               # same law, candidates in another order
+    drop = logp.clone(); drop.scatter_(1, y_col[:, None], float("-inf")); drop = torch.log_softmax(drop, 1)
+    other = (idx, drop, torch.ones(32, dtype=torch.bool))                      # mu drops base's token; every row flagged redo
+    C.replay_step(st, slots, valid, idx, y_col, pi, [null, other], V)
     assert float(st.rp_d[slots, 0].abs().max()) == 0.0 and float(st.rp_L[slots, 0].abs().max()) == 0.0 and int(st.rp_z[slots, 0].sum()) == 0
-    assert bool(torch.isinf(st.rp_d[slots, 1]).all()) and int(st.rp_z[slots, 1].sum()) == 32
+    assert bool(torch.isinf(st.rp_d[slots, 1]).all()) and int(st.rp_z[slots, 1].sum()) == 32 and int(st.rp_redo[slots, 1].sum()) == 32
+    assert int(st.rp_bad) == 0

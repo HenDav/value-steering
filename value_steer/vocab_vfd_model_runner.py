@@ -162,6 +162,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         # in filter_stats; (3) the no-survivor fallback is branch-free. The mask, z and the sampled law are unchanged by construction;
         # tests/test_fast_warp.py checks the support against apply_top_k_top_p_pytorch and the bench harness checks token identity.
         self.fast_prewarp: bool = bool(cfg.get("fast_prewarp", False))
+        # candidate count without top-k (the nucleus is decided on the top-M; a row whose nucleus may reach past them is a "redo" row,
+        # counted per request under coupled sampling). Default 1024 as before.
+        self.fast_prewarp_m: int = int(cfg.get("fast_prewarp_m", 1024))
         # fast_prewarp_check: ALSO run vLLM's warp, count (row, token) support disagreements, and decode with vLLM's support
         self.fast_prewarp_check: bool = bool(cfg.get("fast_prewarp_check", False))
         self._fast_redo_rows = 0; self._fpc_rows = 0; self._fpc_rows_differ = 0; self._fpc_tokens_differ = 0
@@ -503,7 +506,10 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._aa_positions, self._aa_factor = validate_actadd_cfg(
                 ac, n_layers=n_layers, midsteer_enabled=self.midsteer_enabled,
                 steer_enabled=self.steer_enabled,
-                never_mask=self._never_mask or not self.vocab_vfd_enabled,
+                # a coupled trunk carries the hooks at factor 0 for base (enforced per request in _actadd_req), so the head reads base's own
+                # hidden; the replay's ActAdd settings run on their own cache copies and never reach the head
+                never_mask=self._never_mask or not self.vocab_vfd_enabled or (str(cfg.get("mode", "")) == "trunk"
+                                                                             and bool((cfg.get("coupled") or {}).get("enabled", False))),
                 enforce_eager=bool(getattr(self.model_config, "enforce_eager", False)),
                 prefix_caching=bool(getattr(cc, "enable_prefix_caching", False)),
                 compile_cache_disabled=os.environ.get("VLLM_DISABLE_COMPILE_CACHE", "0") not in ("0", "", "false"))
@@ -602,6 +608,21 @@ class VocabVFDModelRunner(GPUModelRunner):
             if "FULL" in mode_:
                 raise ValueError(f"replay needs piecewise CUDA graphs or eager (cudagraph_mode {mode_}): a FULL graph would replay base's cache "
                                  "addresses in the setting passes")
+            self._rp_vec = []
+            hooked = sorted(self._aa_layers) if self.actadd_enabled else []
+            n_layers_ = int(getattr(self.model_config.hf_text_config, "num_hidden_layers"))
+            for x in self._rp:
+                if x.get("factor") is None:
+                    self._rp_vec.append(None); continue
+                blob = torch.load(x["vectors"], map_location="cpu") if x.get("vectors") else None
+                if blob is None:
+                    self._rp_vec.append(None); continue
+                vv = blob["layers"] if isinstance(blob, dict) and "layers" in blob else blob
+                m = actadd_layer_map(vv, n_layers=n_layers_)
+                if not set(m) <= set(hooked):
+                    raise ValueError(f"replay setting {x}: layers {sorted(set(m) - set(hooked))} are not hooked in this engine (the base pass "
+                                     "must carry hooks on the union of every steering setting's layers)")
+                self._rp_vec.append({li: torch.as_tensor(v).reshape(-1).to(self.device, self.model_config.dtype) for li, v in m.items()})
             for i, x in enumerate(self._rp):
                 if x.get("lora") is not None:
                     if getattr(self, "lora_manager", None) is None:
@@ -635,7 +656,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             b = self._cs_buf
             slots, valid, gen = b["slot"].gpu[:n], b["valid"].gpu[:n].bool(), b["gen"].gpu[:n]
             keys = C.row_keys(b["seed"].gpu[:n], b["pos"].gpu[:n])
-            idx, keep, zc, raw, T, none, zc_all, piT = cand
+            idx, keep, zc, raw, T, none, zc_all, piT, redo = cand
             s = logits.gather(1, idx)
             g = C.gumbel(keys, idx)
             if self.mode == "trunk":
@@ -645,22 +666,30 @@ class VocabVFDModelRunner(GPUModelRunner):
                     if hs is None or len(hs) != len(self._rp):
                         raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
                     h0 = self._rp_h0; self._rp_h0 = None
-                    C.replay_step(self._cs, slots, valid, idx, keep, raw, T, col, [self._rp_logp(h) for h in hs], pi_logp=self._rp_logp(h0))
+                    C.replay_step(self._cs, slots, valid, idx, col, self._rp_logp(h0), [self._rp_logp(h) for h in hs], V=logits.shape[1])
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
+            # after the step's snapshot (taken inside trunk_step / own_step): rows the candidate set could not decide exactly
+            self._cs.redo[slots] = self._cs.redo[slots] + (valid & redo).long()
             return idx.gather(1, col[:, None]).squeeze(1), None
 
         tts.forward = forward
 
     def _rp_logp(self, h):
-        """log mu_s [R, V] of one setting's hidden rows: the LM head, then the cell's law (temperature -> top-k -> top-p, vLLM's own
-        warp function, the pinned nucleus kernel) on the setting's own logits"""
-        from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p
+        """the cell's law on one set of hidden rows, built by EXACTLY the candidate-path steps the trunk samples base from (LM head ->
+        top-M candidates -> candidate_warp -> log-softmax of raw / T over the kept candidates). Returns (idx [R, M], logp [R, M] with -inf
+        off the support, redo [R]). Base's rows through this function reproduce the trunk's own law bit for bit, so base's sampled
+        token is in its support by construction, and a null setting is identical to base."""
+        from .steering_ops import candidate_warp, warp_candidates_m
         lg = self._rp_lm(h)
-        R = lg.shape[0]; T = max(self.prewarp_temp, 1e-5); dev = lg.device
-        kk = None if self.prewarp_top_k <= 0 else torch.full((R,), self.prewarp_top_k, device=dev, dtype=torch.long)
-        pp = None if self.prewarp_top_p >= 1.0 else torch.full((R,), self.prewarp_top_p, device=dev, dtype=torch.float32)
-        return torch.log_softmax(apply_top_k_top_p(lg.float() / T, kk, pp), dim=-1)
+        R, V = lg.shape; T = max(self.prewarp_temp, 1e-5); k = self.prewarp_top_k; p = self.prewarp_top_p
+        M = warp_candidates_m(V, k, self.fast_prewarp_m)
+        raw, idx0 = torch.topk(lg, M, dim=1, sorted=True)
+        lse = torch.logsumexp(lg.float() / T, dim=-1, keepdim=True) if (k <= 0 and p < 1.0) else None
+        _, idx, keep, redo = candidate_warp(raw.float() / T, idx0, k, p, V, lse)
+        raw_c = lg.gather(1, idx)
+        logp = torch.log_softmax(torch.where(keep, raw_c.float() / T, torch.full_like(raw_c, float("-inf"), dtype=torch.float32)), dim=1)
+        return idx, logp, redo
 
     def _kv_clone(self) -> dict:
         """a zeroed copy of every KV / Mamba state storage, each layer's view rebuilt on its storage's copy (vas_q's rule: one copy per
@@ -703,9 +732,18 @@ class VocabVFDModelRunner(GPUModelRunner):
                 if rq is not None:
                     self._set_active_loras((rq.lora_int_id,) * R, (rq.lora_int_id,) * N, {rq})
                 if x.get("factor") is not None:
+                    vec = self._rp_vec[j]
+                    if vec is not None:
+                        # this setting's directions into the hooks' registered buffers (same addresses, so captured graphs read them);
+                        # base's own pass runs at coefficient 0, so whatever direction sits there never touches base's rows
+                        layers_ = self._decoder_layers()
+                        for li in self._aa_layers:
+                            b_ = layers_[li].vs_actadd_dir
+                            b_.copy_(vec[li]) if li in vec else b_.zero_()
                     n = int(self.input_batch.num_reqs)
                     fb = torch.full((n,), float(x["factor"]), dtype=torch.float32, device=self._aa_coef.device)
-                    fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu, self._aa_start_buf.gpu[:n], fb, N)
+                    # n real token rows (CUDA-graph padding rows have no request: indexing them is out of bounds)
+                    fill_actadd_coef(self._aa_coef, self.positions, self.req_indices.gpu, self._aa_start_buf.gpu[:n], fb, self._aa_n)
                 hs.append(super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
                                                  inputs_embeds=inputs_embeds, **model_kwargs).clone())
             finally:
@@ -956,6 +994,8 @@ class VocabVFDModelRunner(GPUModelRunner):
                 raise ValueError(f"actadd positions=post_instruction but request {req_id} carries no "
                                  "extra_args['vs_actadd_start'] (the fork's first_eoi_tok); refusing to guess")
             r = (start, float(ea.get("vs_actadd_factor", self._aa_factor)))
+            if self.mode == "trunk" and r[1] != 0.0:
+                raise ValueError(f"trunk request {req_id} carries ActAdd factor {r[1]}: base's rows must be unsteered (steering runs as replay settings)")
             if len(self._aa_req_cache) > 65536:
                 self._aa_req_cache.clear()
             self._aa_req_cache[req_id] = r
@@ -967,6 +1007,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._cs_fill(scheduler_output)
         if self.actadd_enabled:
             n = int(scheduler_output.total_num_scheduled_tokens)
+            self._aa_n = n                                                  # real (unpadded) token rows; the replay's ActAdd passes refill with it
             nreq = int(self.input_batch.num_reqs)
             st_np, f_np = self._aa_start_buf.np, self._aa_factor_buf.np
             for k, rid in enumerate(self.input_batch.req_ids[:nreq]):
@@ -1199,7 +1240,7 @@ class VocabVFDModelRunner(GPUModelRunner):
             _ic.emulate_precision_casts = True
             _dc.recompile_limit = max(int(getattr(_dc, "recompile_limit", 8)), 64)
             self._cand_fn = torch.compile(cand_step, dynamic=True)
-        M = warp_candidates_m(V, k)
+        M = warp_candidates_m(V, k, self.fast_prewarp_m)
         vh = self.value_head.value_hidden(hidden_states).to(hidden_states.dtype)
         W = None; zfull = None; cap = None; sc = 1.0
         if self.prewarp_gather:
@@ -1253,7 +1294,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         T = max(self.prewarp_temp, 1e-5); k = self.prewarp_top_k; p = self.prewarp_top_p
         if (k <= 0 or k >= V) and p >= 1.0:
             return None                                                   # no warp: the support is the vocabulary, nothing to gain
-        M = warp_candidates_m(V, k)
+        M = warp_candidates_m(V, k, self.fast_prewarp_m)
         raw, idx0 = torch.topk(logits, M, dim=1, sorted=True)             # descending; w = raw.float()/T is monotone in raw
         vals = raw.float() / T
         lf = None
@@ -1328,7 +1369,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         if self._cs is not None:                                           # the coupled sampler draws on exactly these candidates
             piT_c = (torch.softmax((lf if lf is not None else logits.float()) / T, dim=-1).gather(1, idx)
                      if (self.mode == "trunk" and self._cs.W) else None)        # ARGS's untruncated pi_T, the same op as mode args
-            self._cs_cand = (idx, keep, zc, raw_c, T, (none.squeeze(1) if self.mode == "filter" else None), zc_all, piT_c)
+            self._cs_cand = (idx, keep, zc, raw_c, T, (none.squeeze(1) if self.mode == "filter" else None), zc_all, piT_c, redo)
         # ---- monitor statistics, candidate space, on the GPU (same definitions as the full path; not used by decoding)
         dep = torch.softmax(asc.masked_fill(~keep, float("-inf")), dim=-1)   # deployed law on the support
         if lse is not None and T == 1.0:

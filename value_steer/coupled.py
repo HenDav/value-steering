@@ -21,7 +21,7 @@ import torch
 
 M32 = 0xFFFFFFFF
 FIELDS = ("coupled", "fork_gen", "fork_tok", "lmu", "lpi_at_fork", "fork_lmu_tok", "fork_lpi_tok", "lpi", "own_lmu", "nfb", "nsteps",
-          "chk", "cd_d", "cd_L", "ar_d", "ar_L", "rp_d", "rp_L", "rp_z")
+          "chk", "cd_d", "cd_L", "ar_d", "ar_L", "rp_d", "rp_L", "rp_z", "redo", "rp_redo")
 
 
 def _fmix32(x: torch.Tensor) -> torch.Tensor:
@@ -123,6 +123,8 @@ class CoupledState:
         self.rp_d = g(o.get("rp_d"), (n, S), 0.0, torch.float64)              # replay: sum log mu_s(y) - log pi(y) (-inf after a genuine zero)
         self.rp_L = g(o.get("rp_L"), (n, S), 0.0, torch.float64)              # replay: sum log Lambda_t over pi's support
         self.rp_z = g(o.get("rp_z"), (n, S), 0, torch.long)                   # replay: base tokens outside mu_s's support (genuine zeros)
+        self.redo = g(o.get("redo"), (n,), 0, torch.long)                     # own steps whose nucleus the candidate set could not decide
+        self.rp_redo = g(o.get("rp_redo"), (n, S), 0, torch.long)             # the same for each replay setting's law
         # each request's state BEFORE its latest step: with async scheduling vLLM runs one more step after a request's final token and
         # discards that token, so the driver reads `prev` whenever the recorded steps exceed the request's real length by one
         for k in FIELDS:
@@ -147,12 +149,12 @@ class CoupledState:
 
     def _records(self, c, prefix, s):
         r = {"lpi": float(c[prefix + "lpi"][s]), "own_lmu": float(c[prefix + "own_lmu"][s]), "n_fallback": int(c[prefix + "nfb"][s]),
-             "steps": int(c[prefix + "nsteps"][s]), "chk": int(c[prefix + "chk"][s])}
+             "steps": int(c[prefix + "nsteps"][s]), "chk": int(c[prefix + "chk"][s]), "redo_steps": int(c[prefix + "redo"][s])}
         if self.B:
             r["cd"] = [{"d": float(c[prefix + "cd_d"][s, b]), "L": float(c[prefix + "cd_L"][s, b])} for b in range(self.B)]
         if self.S:
-            r["replay"] = [{"d": float(c[prefix + "rp_d"][s, j]), "L": float(c[prefix + "rp_L"][s, j]), "zeros": int(c[prefix + "rp_z"][s, j])}
-                           for j in range(self.S)]
+            r["replay"] = [{"d": float(c[prefix + "rp_d"][s, j]), "L": float(c[prefix + "rp_L"][s, j]), "zeros": int(c[prefix + "rp_z"][s, j]),
+                            "redo_steps": int(c[prefix + "rp_redo"][s, j])} for j in range(self.S)]
         if self.W:
             r["args"] = [{"d": float(c[prefix + "ar_d"][s, w]), "L": float(c[prefix + "ar_L"][s, w])} for w in range(self.W)]
         if self.A:
@@ -290,32 +292,27 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     return y_col
 
 
-def replay_step(st: CoupledState, slots, valid, idx, keep, raw, T, y_col, mu_logp, pi_logp=None):
-    """one replay step: base's row is bit-identical to its recorded pass (the checksum proves it), and each model-changing setting s
-    ran its own forward on the SAME prefix in the SAME step. mu_logp[s] [R, V] = log mu_s under the cell's law (temperature -> top-k ->
-    top-p on the setting's own logits; -inf off its support). Accumulates Delta, log Lambda over pi's support, and genuine zeros."""
-    y_tok = idx.gather(1, y_col[:, None])                                               # [R,1]
-    if pi_logp is not None:
-        # base's law from base's own hidden rows through the very function that builds mu_s (same LM head, same warp, same reduction):
-        # a null setting then gives exactly 0, not reduction-order rounding. pi's support = where this is finite.
-        lpy = pi_logp.gather(1, y_tok).squeeze(1).double()
-        st.rp_bad += (valid & torch.isinf(lpy)).sum()                                  # must stay 0 (warp mismatch); read at dump, no sync here
-        supp = torch.isfinite(pi_logp)
-    else:
-        neg = torch.full_like(raw, float("-inf"), dtype=torch.float32)
-        logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)
-        lpy = logpi.gather(1, y_col[:, None]).squeeze(1).double()
-    for j, mu in enumerate(mu_logp):
-        lmy = mu.gather(1, y_tok).squeeze(1).double()
+def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
+    """one replay step. Base's row is bit-identical to its recorded pass (checksums), and each setting ran its own forward on the same
+    prefix in the same step. pi and every mu are (cand idx [R,M], logp [R,M] (-inf off the support), redo [R]) from ONE function, the
+    candidate path the trunk samples base from. Accumulates Delta = log mu(y) - log pi(y), log Lambda over pi's support, genuine zeros
+    (base's token outside mu's support), and rows whose nucleus the candidates could not decide."""
+    pidx, plogp, _ = pi
+    y_tok = idx.gather(1, y_col[:, None])                                               # [R,1] base's sampled token id
+    hit = pidx == y_tok
+    lpy = torch.where(hit, plogp, torch.full_like(plogp, float("-inf"))).max(dim=1).values.double()
+    st.rp_bad += (valid & torch.isinf(lpy)).sum()                                      # must stay 0: base's token is in its own support
+    supp = torch.isfinite(plogp)
+    for j, (midx, mlogp, mredo) in enumerate(mus):
+        full = torch.full((midx.shape[0], V), float("-inf"), dtype=mlogp.dtype, device=mlogp.device).scatter_(1, midx, mlogp)
+        lmy = full.gather(1, y_tok).squeeze(1).double()
         zero = torch.isinf(lmy)
         d = lmy - lpy                                                                    # -inf at a genuine zero, and it stays -inf
-        if pi_logp is not None:
-            L = torch.where(supp, mu - pi_logp, torch.full_like(pi_logp, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
-        else:
-            L = torch.where(keep, mu.gather(1, idx) - logpi, torch.full_like(logpi, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
+        L = torch.where(supp, full.gather(1, pidx) - plogp, torch.full_like(plogp, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
         st.rp_d[slots, j] = st.rp_d[slots, j] + torch.where(valid, d, torch.zeros_like(d))
         st.rp_L[slots, j] = st.rp_L[slots, j] + torch.where(valid, L, torch.zeros_like(L))
         st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).long()
+        st.rp_redo[slots, j] = st.rp_redo[slots, j] + (valid & mredo).long()
 
 
 def own_step(st: CoupledState, slots, valid, idx, keep, raw, T, s_final, g, fallback_rows=None):
