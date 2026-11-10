@@ -45,10 +45,13 @@ def row_keys(seed: torch.Tensor, pos: torch.Tensor, stream: int = 0) -> torch.Te
 
 
 def uniforms(keys: torch.Tensor, tok: torch.Tensor) -> torch.Tensor:
-    """keys [R] (uint32 in int64), tok [R, M] int64 -> u [R, M] float32 strictly inside (0, 1)"""
+    """keys [R] (uint32 in int64), tok [R, M] int64 -> u [R, M] float32 strictly inside (0, 1).
+    23 bits, not 24: (2^24 - 1 + 0.5) * 2^-24 = 1 - 2^-25 is not a float32 and rounds to 1.0, so the top hash value gave u = 1,
+    Gumbel = +inf, and -inf + inf = NaN on an off-support candidate (seen once in 11k Nemotron steps, 2026-11-10). With 23 bits the
+    extremes 2^-24 and 1 - 2^-24 are exact float32 values and the Gumbel noise is always finite."""
     t = _fmix32((tok * 0x9E3779B1 + 0x7F4A7C15) & M32)
     h = _fmix32(keys.unsqueeze(1) ^ t)
-    return ((h >> 8).to(torch.float32) + 0.5) * (2.0 ** -24)
+    return ((h >> 9).to(torch.float32) + 0.5) * (2.0 ** -23)
 
 
 def gumbel(keys: torch.Tensor, tok: torch.Tensor) -> torch.Tensor:
@@ -90,6 +93,8 @@ class CoupledState:
         self.args_k = int(args_k)
         self.S = int(n_replay)                                                 # replay settings: model-changing methods scored in base's own step
         self.rp_bad = torch.zeros((), dtype=torch.long, device=device)       # replay rows whose own token fell outside base's rebuilt support
+        self.strict_support = True; self.last_support_violations = 0             # diagnostics may set strict_support False to read the count
+        self.samp_bad = torch.zeros((), dtype=torch.long, device=device)     # sampled tokens outside the support they were drawn from: always 0
         self.slot_of: dict[str, int] = {}
         self.cap = 0
         self._grow(1024)
@@ -172,9 +177,13 @@ class CoupledState:
         c = {k: getattr(self, k)[:n].cpu() for k in FIELDS}
         c.update({"p_" + k: getattr(self, "p_" + k)[:n].cpu() for k in FIELDS})
         out = {}
+        sb = int(self.samp_bad); self.samp_bad.zero_()
+        if sb:
+            raise RuntimeError(f"coupled sampler: {sb} sampled tokens lay outside the support they were drawn from (the sampler is wrong)")
         bad = int(self.rp_bad); self.rp_bad.zero_()
-        if bad:
+        if bad and self.strict_support:
             raise RuntimeError(f"replay: {bad} rows had base's own token outside base's support rebuilt in the same step (warp mismatch)")
+        self.last_support_violations = bad
         for rid, s in self.slot_of.items():
             r = self._records(c, "", s); r["prev"] = self._records(c, "p_", s)
             out[rid] = r
@@ -246,6 +255,7 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)        # deployed pi on the support
     sc = s_final + g
     y_col = argmax_min_id(sc, idx)
+    st.samp_bad += (valid & ~torch.isfinite(s_final.gather(1, y_col[:, None]).squeeze(1))).sum()
     st.chk[slots] = torch.where(valid, st.chk[slots] * 1000003 + _checksum(s_final, idx, keep), st.chk[slots])
     if st.B or st.W:
         if zc_all is None or (st.W and piT_full is None):
@@ -292,6 +302,24 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     return y_col
 
 
+DIAG = {"rows": 0, "set_diff": 0, "keep_diff": 0, "viol": 0, "viol_set_diff": 0, "viol_keep_diff": 0, "viol_redo": 0, "logit_diff_rows": 0}
+
+
+def replay_diag(idx, keep, raw, pi, y_col, redo, raw_reb):
+    """DIAGNOSTIC ONLY (syncs): compare the trunk's candidate law with its rebuild from the same hidden rows"""
+    pidx, plogp, _ = pi
+    a = torch.sort(torch.where(keep, idx, -1), 1).values; b = torch.sort(torch.where(torch.isfinite(plogp), pidx, -1), 1).values
+    sd = (torch.sort(idx, 1).values != torch.sort(pidx, 1).values).any(1); kd = (a != b).any(1)
+    y_tok = idx.gather(1, y_col[:, None]); viol = ~((pidx == y_tok) & torch.isfinite(plogp)).any(1)
+    DIAG["rows"] += int(idx.shape[0]); DIAG["set_diff"] += int(sd.sum()); DIAG["keep_diff"] += int(kd.sum()); DIAG["viol"] += int(viol.sum())
+    DIAG["viol_set_diff"] += int((viol & sd).sum()); DIAG["viol_keep_diff"] += int((viol & kd).sum()); DIAG["viol_redo"] += int((viol & redo).sum())
+    DIAG["logit_diff_rows"] += int((raw_reb != raw).any(1).sum())
+    for r in torch.nonzero(viol).flatten().tolist()[:6]:
+        DIAG.setdefault("viol_rows", []).append({"n_keep": int(keep[r].sum()), "nan_raw": int(torch.isnan(raw[r].float()).sum()),
+            "inf_raw": int(torch.isinf(raw[r].float()).sum()), "y_col": int(y_col[r]), "y_in_keep": bool(keep[r, int(y_col[r])]),
+            "raw_y": float(raw[r, int(y_col[r])].float()), "raw_max": float(raw[r].float().max()), "redo": bool(redo[r])})
+
+
 def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
     """one replay step. Base's row is bit-identical to its recorded pass (checksums), and each setting ran its own forward on the same
     prefix in the same step. pi and every mu are (cand idx [R,M], logp [R,M] (-inf off the support), redo [R]) from ONE function, the
@@ -322,6 +350,7 @@ def own_step(st: CoupledState, slots, valid, idx, keep, raw, T, s_final, g, fall
     logpi = torch.log_softmax(torch.where(keep, raw.float() / T, neg), dim=1)
     logmu = torch.log_softmax(s_final, dim=1)
     col = argmax_min_id(s_final + g, idx)
+    st.samp_bad += (valid & ~torch.isfinite(s_final.gather(1, col[:, None]).squeeze(1))).sum()
     _own_update(st, slots, valid, logpi.gather(1, col[:, None]).squeeze(1).double(), logmu.gather(1, col[:, None]).squeeze(1).double(),
                 fallback_rows)
     return col

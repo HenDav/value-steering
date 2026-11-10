@@ -539,6 +539,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         # trunk with no thresholds = a plain coupled run (base, or a LoRA / GRPO / steering run of its own): same sampler, own sums only
         self._cs_cd = [float(b) for b in (cc.get("cd_betas") or [])]; self._cs_aw = [float(w) for w in (cc.get("args_ws") or [])]
         self._cs_preempt: dict = {}; self._cs_lastcomp: dict = {}
+        # peak cache demand of this engine (host counts, no sync): a replay sizes each setting's cache copy to it instead of fixing the pool
+        self._cs_peak = {"tokens_in_flight": 0, "running": 0, "max_seq_tokens": 0}
         if self.mode == "trunk" and not self.coupled_on:
             raise ValueError("mode=trunk needs coupled.enabled")
         if (self._cs_alphas or self._cs_cd or self._cs_aw) and self.mode != "trunk":
@@ -666,7 +668,10 @@ class VocabVFDModelRunner(GPUModelRunner):
                     if hs is None or len(hs) != len(self._rp):
                         raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
                     h0 = self._rp_h0; self._rp_h0 = None
-                    C.replay_step(self._cs, slots, valid, idx, col, self._rp_logp(h0), [self._rp_logp(h) for h in hs], V=logits.shape[1])
+                    pi_ = self._rp_logp(h0)
+                    if os.environ.get("VS_REPLAY_DIAG", "0") == "1":     # diagnostic only (host syncs every step)
+                        C.replay_diag(idx, keep, raw, pi_, col, redo, self._rp_lm(h0).gather(1, idx))
+                    C.replay_step(self._cs, slots, valid, idx, col, pi_, [self._rp_logp(h) for h in hs], V=logits.shape[1])
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
             # after the step's snapshot (taken inside trunk_step / own_step): rows the candidate set could not decide exactly
@@ -793,6 +798,13 @@ class VocabVFDModelRunner(GPUModelRunner):
             b["gen"].np[k] = comp - npt; b["slot"].np[k] = self._cs.slot(rid)
         for v in b.values():
             v.copy_to_gpu(n)
+        tif = int(sum(int(x) for x in b["pos"].np[:n])); pk = self._cs_peak
+        pk["tokens_in_flight"] = max(pk["tokens_in_flight"], tif); pk["running"] = max(pk["running"], n)
+        pk["max_seq_tokens"] = max(pk["max_seq_tokens"], int(max(b["pos"].np[:n])) if n else 0)
+
+    def coupled_peaks(self) -> dict:
+        """the most tokens / sequences this engine ever held at once (and the longest sequence), for sizing a replay's cache copies"""
+        return dict(self._cs_peak)
 
     def coupled_dump(self) -> dict:
         if self._cs is None:

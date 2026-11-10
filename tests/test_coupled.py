@@ -242,3 +242,15 @@ def test_replay_step_null_is_exact_and_zeros_are_counted():
     assert float(st.rp_d[slots, 0].abs().max()) == 0.0 and float(st.rp_L[slots, 0].abs().max()) == 0.0 and int(st.rp_z[slots, 0].sum()) == 0
     assert bool(torch.isinf(st.rp_d[slots, 1]).all()) and int(st.rp_z[slots, 1].sum()) == 32 and int(st.rp_redo[slots, 1].sum()) == 32
     assert int(st.rp_bad) == 0
+
+
+def test_noise_extremes_are_finite():
+    # the largest and smallest hash values must give u strictly inside (0, 1) and a finite Gumbel
+    h = torch.tensor([0, C.M32], dtype=torch.long)
+    u = ((h >> 9).to(torch.float32) + 0.5) * (2.0 ** -23)
+    assert float(u.min()) > 0.0 and float(u.max()) < 1.0
+    g = -torch.log(-torch.log(u))
+    assert bool(torch.isfinite(g).all())
+    k = _keys(512)
+    G = C.gumbel(k, torch.arange(20000, dtype=torch.long).expand(512, -1))
+    assert bool(torch.isfinite(G).all())
