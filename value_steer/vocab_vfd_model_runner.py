@@ -565,6 +565,10 @@ class VocabVFDModelRunner(GPUModelRunner):
             if any(not 0.0 < a < 1.0 for a in self._cs_alphas):
                 raise ValueError(f"coupled.trunk_thresholds must lie in (0, 1): {self._cs_alphas}")
             self.fast_compile = False
+            if bool(getattr(vllm_config.cache_config, "enable_prefix_caching", False)):
+                # measured 11-10: on the hybrid models (Qwen3.5 GDN, Nemotron Mamba) prefix caching keeps recurrent state outside the layers'
+                # kv_cache, so two runs of the same pass differ (Qwen 0/48, Nemotron 0/48 checksums) and a replay's setting copies miss it
+                raise ValueError("coupled sampling needs enable_prefix_caching=False (cross-process reproducibility on the hybrid models)")
             self._cs_buf = self._make_buffer(5 * self.max_num_reqs, dtype=torch.int64)   # rows: seed | pos | valid | gen | slot (one copy per step)
 
     # STEER CAPTURE (rebuttal 2026-10-19, Hen: option 2 steering scorer). vocab_vfd.capture = true stashes every forward's
