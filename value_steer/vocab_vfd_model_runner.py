@@ -576,6 +576,11 @@ class VocabVFDModelRunner(GPUModelRunner):
                 # kv_cache, so two runs of the same pass differ (Qwen 0/48, Nemotron 0/48 checksums) and a replay's setting copies miss it
                 raise ValueError("coupled sampling needs enable_prefix_caching=False (cross-process reproducibility on the hybrid models)")
             self._cs_buf = self._make_buffer(5 * self.max_num_reqs, dtype=torch.int64)   # rows: seed | pos | valid | gen | slot (one copy per step)
+            # LoRA shrink kernels split K and combine the parts with atomic adds (split_k 64 / 8), so a LoRA computation is not reproducible
+            # run to run (measured 11-11: two plain LoRA runs, same setup, 31/64 Gemma rows identical). vLLM's own batch-invariant LoRA config
+            # (split_k 1) is selected by this module flag, read on every config lookup; only the LoRA kernel configs depend on it.
+            import vllm.lora.ops.triton_ops.utils as _lu
+            _lu.is_batch_invariant = True
             # filter mode (branch waves): each request's own threshold logit (extra_args vs_threshold), so one wave carries every alpha
             self._cs_thr_buf = self._make_buffer(self.max_num_reqs, dtype=torch.float32); self._cs_thr_cache: dict = {}
 
@@ -642,7 +647,7 @@ class VocabVFDModelRunner(GPUModelRunner):
                 if x.get("lora") is not None:
                     if getattr(self, "lora_manager", None) is None:
                         raise ValueError("replay LoRA settings need enable_lora=True")
-                    rq = LoRARequest(f"rp{i}", 7001 + i, x["lora"])
+                    rq = LoRARequest(f"rp{i}", int(x.get("lora_int_id", 7001 + i)), x["lora"])   # lora_int_id: identity-test diagnostic only
                     if not self.add_lora(rq):
                         raise ValueError(f"replay: the LoRA manager refused {x['lora']}")
                     self._rp_reqs.append(rq)
@@ -734,6 +739,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         # a captured graph's output lives in graph-owned memory that the next replay of the same graph overwrites: copy each pass out
         out = out.clone(); hs = []
         aa_base = self._aa_coef.clone() if self.actadd_enabled else None
+        # vLLM's LoRA mapping for base's rows this step (real tokens only), restored as is after the settings, so base's state leaves the step
+        # exactly as vLLM set it (a reset to "no adapter" is wrong whenever base's own requests carry an adapter)
+        am = self.lora_manager._adapter_manager if getattr(self, "lora_manager", None) is not None else None
+        base_map = am._last_mapping if am is not None else None
         for j, x in enumerate(self._rp):
             self._rp_swap(j)
             try:
@@ -764,7 +773,10 @@ class VocabVFDModelRunner(GPUModelRunner):
                                                  inputs_embeds=inputs_embeds, **model_kwargs).clone())
             finally:
                 if self._rp_reqs[j] is not None:
-                    self._set_active_loras((0,) * R, (0,) * N, set())
+                    if base_map is not None:
+                        am.set_adapter_mapping(base_map)
+                    else:
+                        self._set_active_loras((0,) * R, (0,) * N, set())
                 if aa_base is not None:
                     self._aa_coef.copy_(aa_base)
                 self._rp_swap(j)
@@ -1020,13 +1032,15 @@ class VocabVFDModelRunner(GPUModelRunner):
         if r is None:
             st = self.requests[req_id]
             ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
-            if "vs_actadd_start" in ea:
+            if self._aa_positions == "all" and not self._rp_need_start:
+                # lat steers every position: the rule decides, whatever start a driver sends (11-11: a start sent for lat steered it
+                # post-instruction). With replay settings that need a start, base runs at factor 0 and the start serves those settings.
+                start = 0
+            elif "vs_actadd_start" in ea:
                 start = ea["vs_actadd_start"]
                 # None = the fork's "no first_eoi_tok found": its prompt mask is empty, but its decode-step hook
                 # (seq_len == 1) steers every generated token regardless -> steer from the end of the prompt.
                 start = int(st.num_prompt_tokens) if start is None else int(start)
-            elif self._aa_positions == "all" and not self._rp_need_start:
-                start = 0
             else:
                 raise ValueError(f"actadd positions=post_instruction but request {req_id} carries no "
                                  "extra_args['vs_actadd_start'] (the fork's first_eoi_tok); refusing to guess")

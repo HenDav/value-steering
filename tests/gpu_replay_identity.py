@@ -18,18 +18,31 @@ def main():
     ap.add_argument("--method", choices=["lora", "actadd"], required=True); ap.add_argument("--lora", default="")
     ap.add_argument("--vectors", default=""); ap.add_argument("--positions", default="post_instruction"); ap.add_argument("--factor", type=float, default=0.0)
     ap.add_argument("--thinking", choices=["on", "off", "none"], default="none"); ap.add_argument("--max-num-seqs", type=int, default=64)
+    ap.add_argument("--no-replay", action="store_true", help="control: same engine and batch, no replay setting (save outputs with --save)")
+    ap.add_argument("--setting", choices=["same", "actadd0"], default="same", help="actadd0 (diagnostic): the setting is ActAdd at factor 0 "
+                    "on --vectors, base keeps --method; base's outputs must then equal the no-replay control")
+    ap.add_argument("--same-slot", action="store_true", help="diagnostic: the setting reuses base's adapter id (same GPU slot)")
+    ap.add_argument("--base-plain", action="store_true", help="diagnostic: base's rows carry no method (production), the setting keeps --method")
+    ap.add_argument("--save", default=""); ap.add_argument("--compare", default="", help="outputs saved by a --no-replay run: must be identical")
     ap.add_argument("--util", type=float, default=0.85); ap.add_argument("--kv-bytes", type=float, default=4e9)
     a = ap.parse_args()
     T, K, P = a.law.split(","); T, K, P = float(T), int(K), float(P)
-    if a.method == "lora":
-        setting = {"name": "same", "lora": a.lora}
+    if a.setting == "actadd0":
+        setting = {"name": "actadd0", "factor": 0.0, "positions": "all", "vectors": a.vectors}
+    elif a.method == "lora":
+        setting = {"name": "same", "lora": a.lora, **({"lora_int_id": 1} if a.same_slot else {})}
     else:
         setting = {"name": "same", "factor": a.factor, "positions": a.positions, "vectors": a.vectors}
     vfd = {"enabled": True, "threshold": 0.5, "value_head_path": a.head, "strict": True, "mode": "trunk", "prewarp": True, "prewarp_temp": T,
            "prewarp_top_k": K, "prewarp_top_p": P, "fast_prewarp": True,
-           "coupled": {"enabled": True, "replay": [setting], "replay_identity_test": True}}
-    if a.method == "actadd":
+           "coupled": {"enabled": True, "replay": [] if a.no_replay else [setting], "replay_identity_test": True}}
+    if a.method == "actadd" or a.setting == "actadd0":
         vfd["actadd"] = {"enabled": True, "vectors_path": a.vectors, "positions": a.positions, "factor": 0.0}
+    try:
+        import ss_vllm_lora_alias_patch as _ap      # the runner repo's LoRA aliases (Gemma 4, Nemotron shared experts), as in production
+        _ap.apply()
+    except ImportError:
+        pass
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
     from value_steer.coupled import resolve
@@ -50,17 +63,22 @@ def main():
         ids = tok.encode(full, add_special_tokens=False); n_wo = len(tok.encode(wo, add_special_tokens=False))
         prompts.append({"prompt_token_ids": ids})
         e = {"vs_seed": 1000003 * (len(extra) + 1)}
-        if a.method == "actadd": e.update(vs_actadd_factor=a.factor, vs_actadd_start=n_wo if len(ids) > n_wo else None)
+        if a.method == "actadd" and not a.base_plain: e.update(vs_actadd_factor=a.factor, vs_actadd_start=n_wo if len(ids) > n_wo else None)
         extra.append(e)
     sps = [SamplingParams(temperature=T, top_k=-1, top_p=1.0, max_tokens=a.cap, extra_args=e) for e in extra]
-    lr = LoRARequest("base_method", 1, a.lora) if a.method == "lora" else None
+    lr = LoRARequest("base_method", 1, a.lora) if (a.method == "lora" and not a.base_plain) else None
     outs = llm.generate(prompts, sps, use_tqdm=False, **({"lora_request": lr} if lr else {}))
     D = {k.rsplit("-", 1)[0]: v for k, v in R.coupled_dump().items()}
+    toks = [list(o.outputs[0].token_ids) for o in outs]
+    if a.save: json.dump(toks, open(a.save, "w"))
+    if a.no_replay:
+        print("RESULT", json.dumps({"control": "no replay", "rows": len(toks), "mean_len": sum(map(len, toks)) / len(toks)}), flush=True); return
+    same = sum(x == y for x, y in zip(toks, json.load(open(a.compare)))) if a.compare else None
     z = [resolve(D[o.request_id], len(o.outputs[0].token_ids))["replay"][0] for o in outs]
     bad = [x for x in z if x["d"] != 0.0 or x["L"] != 0.0 or x["zeros"] != 0]
     res = {"method": a.method, "factor": a.factor, "positions": a.positions if a.method == "actadd" else None, "rows": len(z),
            "rows_not_exactly_zero": len(bad), "max_abs_d": max((abs(x["d"]) if math.isfinite(x["d"]) else float("inf")) for x in z),
-           "max_L": max(x["L"] for x in z), "mean_len": sum(len(o.outputs[0].token_ids) for o in outs) / len(outs)}
+           "max_L": max(x["L"] for x in z), "outputs_identical_to_no_replay_control": same, "mean_len": sum(len(o.outputs[0].token_ids) for o in outs) / len(outs)}
     print("RESULT", json.dumps(res), flush=True)
     sys.exit(1 if bad else 0)
 
