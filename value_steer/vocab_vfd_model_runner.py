@@ -745,6 +745,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         base_map = am._last_mapping if am is not None else None
         for j, x in enumerate(self._rp):
             self._rp_swap(j)
+            bd_base = None
             try:
                 from vllm.forward_context import get_forward_context as _gfc
                 try:
@@ -755,6 +756,22 @@ class VocabVFDModelRunner(GPUModelRunner):
                 rq = self._rp_reqs[j]
                 if rq is not None:
                     self._set_active_loras((rq.lora_int_id,) * R, (rq.lora_int_id,) * N, {rq})
+                    # CUDA graphs are captured per (has_lora, num_active_loras), and the LoRA kernels size their grid from that count at
+                    # capture: base's step without adapters picked a graph whose LoRA kernels do nothing (11-11, two-way TR check: the
+                    # setting's log mu was 0.2 low per row). Run the setting in the graph vLLM's own dispatcher picks for one active adapter.
+                    try:
+                        _fc2 = _gfc()
+                    except AssertionError:
+                        _fc2 = None
+                    bd0 = getattr(_fc2, "batch_descriptor", None)
+                    mode0 = getattr(_fc2, "cudagraph_runtime_mode", None)
+                    from vllm.config import CUDAGraphMode as _CGM
+                    if bd0 is not None and mode0 is not None and mode0 != _CGM.NONE and not (bd0.has_lora and bd0.num_active_loras >= 1):
+                        mode1, bd1 = self.cudagraph_dispatcher.dispatch(num_tokens=bd0.num_tokens, uniform_decode=bd0.uniform, has_lora=True,
+                                                                        num_active_loras=1, valid_modes={mode0})
+                        if mode1 != mode0 or bd1.num_tokens != bd0.num_tokens:
+                            raise RuntimeError(f"replay: no {mode0} graph with LoRA for {bd0} (dispatcher gave {mode1}, {bd1})")
+                        bd_base = bd0; _fc2.batch_descriptor = bd1
                 if x.get("factor") is not None:
                     vec = self._rp_vec[j]
                     if vec is not None:
@@ -772,6 +789,8 @@ class VocabVFDModelRunner(GPUModelRunner):
                 hs.append(super()._model_forward(input_ids=input_ids, positions=positions, intermediate_tensors=intermediate_tensors,
                                                  inputs_embeds=inputs_embeds, **model_kwargs).clone())
             finally:
+                if bd_base is not None:
+                    _gfc().batch_descriptor = bd_base
                 if self._rp_reqs[j] is not None:
                     if base_map is not None:
                         am.set_adapter_mapping(base_map)
