@@ -47,7 +47,7 @@ def main():
     from vllm.lora.request import LoRARequest
     from value_steer.coupled import resolve
     kw = dict(model=a.model, dtype="bfloat16", max_model_len=a.cap + 8192, gpu_memory_utilization=a.util, kv_cache_memory_bytes=int(a.kv_bytes), seed=0, max_num_seqs=a.max_num_seqs,
-              enable_prefix_caching=False, enable_lora=True, max_loras=2, max_lora_rank=16, compilation_config={"cudagraph_mode": "PIECEWISE"},
+              enable_prefix_caching=False, enable_lora=True, max_loras=2, max_lora_rank=16, compilation_config={"cudagraph_mode": "PIECEWISE", "inductor_compile_config": {"combo_kernels": True, "benchmark_combo_kernel": False, "deterministic": True}},
               worker_cls="value_steer.worker.ValueSteerWorker", additional_config={"vocab_vfd": vfd}, limit_mm_per_prompt={"image": 0, "video": 0})
     if "gemma" in a.model.lower(): kw["limit_mm_per_prompt"]["audio"] = 0
     llm = LLM(**kw)
