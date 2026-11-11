@@ -169,7 +169,14 @@ def collate(seqs, idx, pad, device):
     return ids.to(device), lab.to(device), am.to(device)
 
 
-def token_nll(model, ids, lab, am, chunk=2048):
+def logit_softcap(model):
+    """the model's final logit soft-cap, or None (11-08: Gemma 4 keeps it in config.text_config -- Gemma4Config has no top-level
+    final_logit_softcapping, so the old top-level lookup scored Gemma 4 on UNCAPPED logits while vLLM samples from the capped model)"""
+    cfg = getattr(model, "config", None); cap = getattr(cfg, "final_logit_softcapping", None)
+    if cap is None: cap = getattr(getattr(cfg, "text_config", None), "final_logit_softcapping", None)
+    return cap
+
+def token_nll(model, ids, lab, am, chunk=512):      # 11-08: 512 (was 2048): the capped Gemma 4 fp32 chunk temporaries OOMed GPU 1 beside the judge; chunking is exact
     """per-sequence completion-token NLL sums and token counts (tensors of shape [batch]), for the current adapter scale.
     LOGITS IN CHUNKS (2026-09-16): a 34k-token math trace over a 248k vocabulary is 34 GB of fp32 logits and as much again for the
     log-softmax; the H200 (140 GB) ran out in backward (job 164236). The decoder body runs once; the LM head + log-softmax run
@@ -179,9 +186,10 @@ def token_nll(model, ids, lab, am, chunk=2048):
     import torch.utils.checkpoint as _ckpt
     body = model.get_decoder() if hasattr(model, "get_decoder") else model.model
     lm = model.get_output_embeddings() if hasattr(model, "get_output_embeddings") else model.lm_head
-    cap = getattr(getattr(model, "config", None), "final_logit_softcapping", None)
+    cap = logit_softcap(model)
     h = body(input_ids=ids, attention_mask=am).last_hidden_state[:, :-1]
     tgt = lab[:, 1:]; mask = tgt != -100; T = tgt.shape[1]
+    chunk = max(8, min(chunk, 1024 // max(1, ids.shape[0])))      # 11-08: ~1024 (row, position) logit rows per chunk however many rows are packed (short Gemma harm rows: B ~ 25 x T ~ 300 x 262k fp32 = 7.5 GB per temporary); exact
     def _chunk(hc, tc):
         lg = lm(hc).float()
         if cap: lg = torch.tanh(lg / cap) * cap
