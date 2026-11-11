@@ -239,3 +239,45 @@ def test_noise_extremes_are_finite():
     k = _keys(512)
     G = C.gumbel(k, torch.arange(20000, dtype=torch.long).expand(512, -1))
     assert bool(torch.isfinite(G).all())
+
+
+def _paper_step_log_survival(lpi_full, lmu_full, y):
+    """the paper's final per-step log(1 - phi) (qfd_repro qfd/metrics/dr.py step_log_survival, handoff section 0), on full-vocabulary
+    log-laws: log mu(A_t) + d(y) - max_{A_t} d, no floor, mu(A_t) clamped at 1, -inf where phi = 1"""
+    inA = torch.isfinite(lpi_full)
+    d = torch.where(inA, lmu_full - lpi_full, torch.full_like(lpi_full, float("-inf")))
+    logm = torch.logsumexp(torch.where(inA, lmu_full, torch.full_like(lmu_full, float("-inf"))), dim=1).clamp_max(0.0)
+    ls = d.gather(1, y.view(-1, 1)).squeeze(1) - d.max(dim=1).values + logm
+    return torch.where(torch.isfinite(ls), ls, torch.full_like(ls, float("-inf")))
+
+
+def test_replay_log_survival_is_the_papers_final_dr():
+    # 11-11: the replay accumulated the earlier floored form; it must equal the paper's final definition step by step, for laws that
+    # put mass outside pi's support (steering, LoRA), drop tokens of it (genuine zeros) or equal it (identity: 0 within 1e-4)
+    g = torch.Generator().manual_seed(5); R, M, V = 64, 24, 1000
+    idx, keep, zc, raw = _case(R=R, M=M, seed=13)
+    fin = torch.where(keep, raw, torch.full_like(raw, float("-inf")))
+    y_col = C.argmax_min_id(fin + C.gumbel(_keys(R), idx), idx)
+    logp = torch.log_softmax(fin, 1); no = torch.zeros(R, dtype=torch.bool)
+    # mu A: its own support = every candidate (also outside pi's), shifted logits; mu B: pi with a few support tokens dropped (not y on even rows)
+    la = torch.log_softmax(raw + 0.7 * torch.randn(R, M, generator=g), 1)
+    lb = logp.clone(); drop = torch.rand(R, M, generator=g) < 0.2
+    drop.scatter_(1, y_col[:, None], (torch.arange(R) % 2 == 1)[:, None])
+    lb = torch.log_softmax(lb.masked_fill(drop, float("-inf")), 1)
+    st = C.CoupledState("cpu", [], n_replay=3)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(R)]); valid = torch.ones(R, dtype=torch.bool)
+    C.replay_step(st, slots, valid, idx, y_col, (idx, logp, no), [(idx, la, no), (idx, lb, no), (idx, logp, no)], V)
+    full = lambda l: torch.full((R, V), float("-inf")).scatter_(1, idx, l)
+    y = idx.gather(1, y_col[:, None]).squeeze(1)
+    for j, lm in enumerate((la, lb, logp)):
+        ref = _paper_step_log_survival(full(logp).double(), full(lm).double(), y)
+        got = st.rp_ls[slots, j]
+        assert torch.equal(torch.isinf(got), torch.isinf(ref)), j
+        f = torch.isfinite(ref)
+        assert torch.allclose(got[f], ref[f], atol=1e-5), (j, float((got[f] - ref[f]).abs().max()))
+        assert float(st.rp_lsmax[slots, j].max()) <= 1e-4
+    assert float(st.rp_ls[slots, 2].abs().max()) <= 1e-4                          # identity law: no drop
+    assert bool(torch.isinf(st.rp_ls[slots, 1][torch.arange(R) % 2 == 1]).all())   # mu(y) = 0: phi = 1
+    # floored form (the old record) can only be >= the final one
+    old = st.rp_d[slots, 0] - st.rp_L[slots, 0]
+    assert bool((old >= st.rp_ls[slots, 0] - 1e-6).all())

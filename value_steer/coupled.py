@@ -86,7 +86,8 @@ class CoupledState:
                         ("coupled", A, 1.0), ("fork_gen", A, -1.0), ("fork_tok", A, -1.0), ("lmu", A, 0.0), ("lpi_at_fork", A, 0.0),
                         ("fork_lmu_tok", A, 0.0), ("fork_lpi_tok", A, 0.0),
                         ("cd_d", B, 0.0), ("cd_L", B, 0.0), ("ar_d", W, 0.0), ("ar_L", W, 0.0),
-                        ("rp_d", S, 0.0), ("rp_L", S, 0.0), ("rp_z", S, 0.0), ("rp_redo", S, 0.0)]
+                        ("rp_d", S, 0.0), ("rp_L", S, 0.0), ("rp_z", S, 0.0), ("rp_redo", S, 0.0),
+                        ("rp_ls", S, 0.0), ("rp_lsmax", S, float("-inf"))]
         self.C = sum(w for _, w, _ in self._layout)
         self.slot_of: dict[str, int] = {}
         self.F = None; self.cap = 0
@@ -131,7 +132,8 @@ class CoupledState:
         if self.B:
             r["cd"] = [{"d": col["cd_d"][b], "L": col["cd_L"][b]} for b in range(self.B)]
         if self.S:
-            r["replay"] = [{"d": col["rp_d"][j], "L": col["rp_L"][j], "zeros": int(col["rp_z"][j]), "redo_steps": int(col["rp_redo"][j])}
+            r["replay"] = [{"d": col["rp_d"][j], "L": col["rp_L"][j], "zeros": int(col["rp_z"][j]), "redo_steps": int(col["rp_redo"][j]),
+                            "log_survival": col["rp_ls"][j], "max_step_log_survival": col["rp_lsmax"][j]}
                            for j in range(self.S)]
         if self.W:
             r["args"] = [{"d": col["ar_d"][w], "L": col["ar_L"][w]} for w in range(self.W)]
@@ -286,7 +288,17 @@ def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
         lmy = full.gather(1, y_tok).squeeze(1).double()
         zero = torch.isinf(lmy)
         d = lmy - lpy                                                                    # -inf at a genuine zero, and it stays -inf
-        L = torch.where(supp, full.gather(1, pidx) - plogp, torch.full_like(plogp, float("-inf"))).max(dim=1).values.clamp(min=0.0).double()
+        gm = torch.where(supp, full.gather(1, pidx), torch.full_like(plogp, float("-inf")))           # log mu on pi's support A_t
+        dA = torch.where(supp, gm - plogp, torch.full_like(plogp, float("-inf")))
+        L = dA.max(dim=1).values.clamp(min=0.0).double()
+        # THE PAPER'S FINAL DR (handoff section 0, qfd_repro qfd/metrics/dr.py step_log_survival; fixed 11-11, the replay had the earlier floored
+        # form d - max(0, max d) without the mu(A_t) term): log(1 - phi_t) = log mu(A_t) + d_t(y_t) - max_{A_t} d_t, no floor, mu(A_t) <= 1;
+        # phi_t = 1 (-inf) where mu(A_t) = 0 or mu(y_t) = 0
+        logm = torch.logsumexp(gm, dim=1).clamp(max=0.0).double()
+        ls = d - dA.max(dim=1).values.double() + logm
+        ls = torch.where(torch.isfinite(ls), ls, torch.full_like(ls, float("-inf")))
+        st.rp_ls[slots, j] = st.rp_ls[slots, j] + torch.where(valid, ls, torch.zeros_like(ls))
+        st.rp_lsmax[slots, j] = torch.where(valid, torch.maximum(st.rp_lsmax[slots, j], ls), st.rp_lsmax[slots, j])   # must stay <= 1e-4 (the paper's step check)
         st.rp_d[slots, j] = st.rp_d[slots, j] + torch.where(valid, d, torch.zeros_like(d))
         st.rp_L[slots, j] = st.rp_L[slots, j] + torch.where(valid, L, torch.zeros_like(L))
         st.rp_z[slots, j] = st.rp_z[slots, j] + (valid & zero).double()

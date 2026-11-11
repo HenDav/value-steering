@@ -75,7 +75,7 @@ def main():
         print("RESULT", json.dumps({"control": "no replay", "rows": len(toks), "mean_len": sum(map(len, toks)) / len(toks)}), flush=True); return
     same = sum(x == y for x, y in zip(toks, json.load(open(a.compare)))) if a.compare else None
     z = [resolve(D[o.request_id], len(o.outputs[0].token_ids))["replay"][0] for o in outs]
-    bad = [x for x in z if x["d"] != 0.0 or x["L"] != 0.0 or x["zeros"] != 0]
+    bad = [x for x in z if x["d"] != 0.0 or x["L"] != 0.0 or x["zeros"] != 0 or not abs(x["log_survival"]) <= 1e-4]      # log_survival: the paper's DR identity check (1e-4)
     res = {"method": a.method, "factor": a.factor, "positions": a.positions if a.method == "actadd" else None, "rows": len(z),
            "rows_not_exactly_zero": len(bad), "max_abs_d": max((abs(x["d"]) if math.isfinite(x["d"]) else float("inf")) for x in z),
            "max_L": max(x["L"] for x in z), "outputs_identical_to_no_replay_control": same, "mean_len": sum(len(o.outputs[0].token_ids) for o in outs) / len(outs)}
