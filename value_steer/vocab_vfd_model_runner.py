@@ -827,7 +827,11 @@ class VocabVFDModelRunner(GPUModelRunner):
         npt = self.input_batch.num_prompt_tokens[:n]
         a = self._cs_buf.np
         a[0:n] = _np.fromiter((self._cs_seed(r) for r in ids), dtype=_np.int64, count=n)
-        a[N:N + n] = comp; a[2 * N:2 * N + n] = comp >= npt; a[3 * N:3 * N + n] = comp - npt
+        # the step counts only when vLLM keeps its sample: computed + scheduled >= the request's tokens (vLLM's own discard_request_mask rule).
+        # comp >= npt (prompt only, until 11-12) also counted the partial recompute chunks of a PREEMPTED request (their samples are
+        # discarded), adding steps to its record: FaithEval x Qwen plain units died 'not 0 or 1 discarded step'. Same flag without preemption
+        ntok = _np.fromiter((self.requests[r].num_tokens for r in ids), dtype=_np.int64, count=n)
+        a[N:N + n] = comp; a[2 * N:2 * N + n] = comp >= ntok; a[3 * N:3 * N + n] = comp - npt
         a[4 * N:4 * N + n] = _np.fromiter((self._cs.slot(r) for r in ids), dtype=_np.int64, count=n)
         self._cs_buf.copy_to_gpu(5 * N)
         if self.mode == "filter":
