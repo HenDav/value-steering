@@ -449,6 +449,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._dump_hidden_on: bool = bool(
             cfg.get("dump_hidden", os.environ.get("VS_VOCAB_DUMP_HIDDEN")))
         self._dump_action = {} if self._dump_hidden_on else None
+        # requests that left the batch: their stacked fp16 hiddens already on the HOST (11-12, see _record_actions)
+        self._dump_host: dict = {}
         # Per-step MASK capture for the equivalence test (plan section 2b). Off unless the config
         # sets dump_masks; when on, _mask_logits stashes this step's `safe` and `allowed` rows and
         # _record_actions attaches them to their request ids, exactly as it does for hiddens.
@@ -1790,6 +1792,16 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._dump_rows += len(entries)
             for j, (r, _row, tok) in enumerate(entries):
                 self._dump_action.setdefault(r, []).append((tok, hh[j]))
+            # HOST OFFLOAD AT EXIT (11-12): a request that is no longer in the batch (finished, or preempted) has its pairs stacked and
+            # copied to the host NOW -- the same one stack + fp16 cast + D2H per request drain_action_dump did, only earlier -- so the GPU
+            # holds the hiddens of running requests only. Before, a 256-request chunk of 32k-token DeepMath traces kept ~9 GB of them on
+            # the GPU until the drain and OOMed 80 GB cards (Nemotron at util 0.85 leaves ~12 GiB outside vLLM). A preempted request that
+            # resumes appends a new GPU run; drain_action_dump joins host chunks and the GPU run in step order. Values are unchanged.
+            live = set(req_ids)
+            for r in [r for r, pairs in self._dump_action.items() if pairs and r not in live]:
+                pairs = self._dump_action.pop(r)
+                hst = self._dump_host.setdefault(r, ([], []))
+                hst[0].extend(t for t, _ in pairs); hst[1].append(torch.stack([x for _, x in pairs]).to(torch.float16).cpu())
         if self._pending_tv is not None:
             self._pending_tv = self._pending_tv.cpu()
             for (r, row, _tok) in entries:
@@ -1813,6 +1825,7 @@ class VocabVFDModelRunner(GPUModelRunner):
     def clear_action_dump(self) -> None:
         if self._dump_action is not None:
             self._dump_action.clear()
+        self._dump_host.clear()
         if self._dump_masks is not None:
             self._dump_masks.clear(); self._pending_masks = None
 
@@ -1830,12 +1843,17 @@ class VocabVFDModelRunner(GPUModelRunner):
         expensive). bf16 -> fp16 is exact for in-range post-norm hiddens (8 -> 10 mantissa bits) and
         matches what the feature cache stores."""
         d = self._dump_action
-        if not d:
+        if not d and not self._dump_host:
             return {}
-        out = {r: ([t for t, _ in pairs],
-                   torch.stack([x for _, x in pairs]).to(torch.float16).cpu())
-               for r, pairs in d.items() if pairs}
-        d.clear()
+        out = {}
+        for r in list(self._dump_host) + [r for r in d if r not in self._dump_host]:
+            toks, parts = self._dump_host.get(r, ([], []))
+            toks, parts = list(toks), list(parts)
+            pairs = d.get(r) or []
+            if pairs:
+                toks += [t for t, _ in pairs]; parts.append(torch.stack([x for _, x in pairs]).to(torch.float16).cpu())
+            if parts: out[r] = (toks, parts[0] if len(parts) == 1 else torch.cat(parts))
+        d.clear(); self._dump_host.clear()
         return out
 
     @torch.no_grad()
