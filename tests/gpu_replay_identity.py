@@ -25,6 +25,9 @@ def main():
     ap.add_argument("--base-plain", action="store_true", help="diagnostic: base's rows carry no method (production), the setting keeps --method")
     ap.add_argument("--save", default=""); ap.add_argument("--compare", default="", help="outputs saved by a --no-replay run: must be identical")
     ap.add_argument("--util", type=float, default=0.85); ap.add_argument("--kv-bytes", type=float, default=4e9)
+    # 11-13 (Hen: the Qwen card cell): the law's presence penalty, applied by the runner before its warp; the replay must rebuild base's law
+    # WITH it (checked directly: runner counter _rp_base_law_bad, rows where _rp_logp(base) != the trunk's law)
+    ap.add_argument("--presence", type=float, default=0.0)
     a = ap.parse_args()
     T, K, P = a.law.split(","); T, K, P = float(T), int(K), float(P)
     if a.setting == "actadd0":
@@ -36,6 +39,8 @@ def main():
     vfd = {"enabled": True, "threshold": 0.5, "value_head_path": a.head, "strict": True, "mode": "trunk", "prewarp": True, "prewarp_temp": T,
            "prewarp_top_k": K, "prewarp_top_p": P, "fast_prewarp": True,
            "coupled": {"enabled": True, "replay": [] if a.no_replay else [setting], "replay_identity_test": True}}
+    if a.presence:
+        vfd["prewarp_penalties"] = True
     if a.method == "actadd" or a.setting == "actadd0":
         vfd["actadd"] = {"enabled": True, "vectors_path": a.vectors, "positions": a.positions, "factor": 0.0}
     try:
@@ -65,7 +70,7 @@ def main():
         e = {"vs_seed": 1000003 * (len(extra) + 1)}
         if a.method == "actadd" and not a.base_plain: e.update(vs_actadd_factor=a.factor, vs_actadd_start=n_wo if len(ids) > n_wo else None)
         extra.append(e)
-    sps = [SamplingParams(temperature=T, top_k=-1, top_p=1.0, max_tokens=a.cap, extra_args=e) for e in extra]
+    sps = [SamplingParams(temperature=T, top_k=-1, top_p=1.0, max_tokens=a.cap, presence_penalty=a.presence, extra_args=e) for e in extra]
     lr = LoRARequest("base_method", 1, a.lora) if (a.method == "lora" and not a.base_plain) else None
     outs = llm.generate(prompts, sps, use_tqdm=False, **({"lora_request": lr} if lr else {}))
     D = {k.rsplit("-", 1)[0]: v for k, v in R.coupled_dump().items()}
@@ -78,9 +83,11 @@ def main():
     bad = [x for x in z if x["d"] != 0.0 or x["L"] != 0.0 or x["zeros"] != 0 or not abs(x["log_survival"]) <= 1e-4]      # log_survival: the paper's DR identity check (1e-4)
     res = {"method": a.method, "factor": a.factor, "positions": a.positions if a.method == "actadd" else None, "rows": len(z),
            "rows_not_exactly_zero": len(bad), "max_abs_d": max((abs(x["d"]) if math.isfinite(x["d"]) else float("inf")) for x in z),
-           "max_L": max(x["L"] for x in z), "outputs_identical_to_no_replay_control": same, "mean_len": sum(len(o.outputs[0].token_ids) for o in outs) / len(outs)}
+           "max_L": max(x["L"] for x in z), "outputs_identical_to_no_replay_control": same, "mean_len": sum(len(o.outputs[0].token_ids) for o in outs) / len(outs),
+           "presence": a.presence, "penalty_steps": int(getattr(R, "_pen_steps", 0)),
+           "base_law_rows": R._rp_base_law_rows, "base_law_rows_not_bit_equal_to_trunk": R._rp_base_law_bad}
     print("RESULT", json.dumps(res), flush=True)
-    sys.exit(1 if bad else 0)
+    sys.exit(1 if (bad or R._rp_base_law_bad or not R._rp_base_law_rows) else 0)
 
 
 if __name__ == "__main__":

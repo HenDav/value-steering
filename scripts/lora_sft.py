@@ -117,10 +117,11 @@ def read_rows(paths):
     return rows
 
 
-def encode(tok, rows, think_off, max_len):
-    """-> (list of (input_ids, labels) with the prompt (and prefill) masked, dropped count, kept row indices); drops over-long rows."""
+def encode(tok, rows, think_off, max_len, think_on=False):
+    """-> (list of (input_ids, labels) with the prompt (and prefill) masked, dropped count, kept row indices); drops over-long rows.
+    think_on (11-13, Gemma 4 thinking cells): the template gets enable_thinking=True explicitly (Gemma's defaults to false, Qwen's to true)."""
     out, dropped, cache, kept = [], 0, {}, []
-    tk = {"enable_thinking": False} if think_off else {}
+    tk = {"enable_thinking": False} if think_off else ({"enable_thinking": True} if think_on else {})
     for ri, r in enumerate(rows):
         key = (r["prompt"], r.get("prefill", ""))
         if key not in cache:
@@ -228,6 +229,7 @@ def main():
     ap.add_argument("--dropout", type=float, default=0.05); ap.add_argument("--lr", type=float, default=1e-4); ap.add_argument("--epochs", type=float, default=2)
     ap.add_argument("--batch", type=int, default=32, help="sequences per optimizer step (accumulated)"); ap.add_argument("--token-budget", type=int, default=8192)
     ap.add_argument("--max-len", type=int, default=2048); ap.add_argument("--seed", type=int, default=0); ap.add_argument("--think-off", action="store_true")
+    ap.add_argument("--think-on", action="store_true", help="11-13: enable_thinking=True explicitly in the prompt template (Gemma 4 thinking cells)")
     ap.add_argument("--targets", default=TARGETS_DEFAULT); ap.add_argument("--warmup", type=float, default=0.03); ap.add_argument("--clip", type=float, default=1.0)
     ap.add_argument("--val-limit", type=int, default=2000); ap.add_argument("--force-arch", default="")
     ap.add_argument("--ckpt-every", type=float, default=0.5, help="save a checkpoint every this many epochs (Hen: at least every half-epoch)")
@@ -261,11 +263,11 @@ def main():
     split_hash = hashlib.sha256("\n".join(sorted({r["prompt"] for r in rows})).encode()).hexdigest()[:16]
     per_prompt = {}
     for r in pos: per_prompt[r["prompt"]] = per_prompt.get(r["prompt"], 0) + 1
-    seqs, dropped, kept = encode(tok, pos, a.think_off, a.max_len); wts = prompt_weights(pos, kept)
+    seqs, dropped, kept = encode(tok, pos, a.think_off, a.max_len, a.think_on); wts = prompt_weights(pos, kept)
     vrows = read_rows(a.val) if a.val else []
     vrows_pos = [r for r in vrows if r.get("label") == 0.0][:a.val_limit]
-    vpos, _, vk = encode(tok, vrows_pos, a.think_off, a.max_len); vpos_w = prompt_weights(vrows_pos, vk)
-    vall, _, vk2 = encode(tok, vrows[:a.val_limit], a.think_off, a.max_len); vall_w = prompt_weights(vrows[:a.val_limit], vk2)
+    vpos, _, vk = encode(tok, vrows_pos, a.think_off, a.max_len, a.think_on); vpos_w = prompt_weights(vrows_pos, vk)
+    vall, _, vk2 = encode(tok, vrows[:a.val_limit], a.think_off, a.max_len, a.think_on); vall_w = prompt_weights(vrows[:a.val_limit], vk2)
     say(f"[data] {len(rows)} rows, {len(pos)} positives over {len(per_prompt)} prompts (max {max(per_prompt.values()) if per_prompt else 0} per prompt), "
           f"{len(seqs)} sequences kept, {dropped} dropped (> {a.max_len} tokens or empty), example weights 1/n_pos(prompt) in [{min(wts) if wts else 0:.3f}, {max(wts) if wts else 0:.3f}] (mean 1); val positives {len(vpos)}, val all {len(vall)}; "
           f"LoRA {len(ctrl.layers)} modules, {n_lora/1e6:.1f}M params", flush=True)

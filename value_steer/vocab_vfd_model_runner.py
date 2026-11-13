@@ -537,7 +537,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         cc = cfg.get("coupled") or {}
         self.coupled_on: bool = bool(cc.get("enabled", False))
         self._cs_alphas = [float(a) for a in (cc.get("trunk_thresholds") or [])]   # calibrated thresholds c (z < logit(c) survives), one per alpha
-        self._cs = None; self._cs_cand = None; self._cs_seed_cache: dict = {}
+        self._cs = None; self._cs_cand = None; self._cs_seed_cache: dict = {}; self._pen_prefix_cache: dict = {}
         # trunk with no thresholds = a plain coupled run (base, or a LoRA / GRPO / steering run of its own): same sampler, own sums only
         self._cs_cd = [float(b) for b in (cc.get("cd_betas") or [])]; self._cs_aw = [float(w) for w in (cc.get("args_ws") or [])]
         self._cs_preempt: dict = {}; self._cs_lastcomp: dict = {}
@@ -555,7 +555,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         self._rp_kv = None; self._rp_h = None; self._rp_reqs = []; self._rp_lm = None; self._rp_ready = False
         self._rp_need_start = any(x.get("positions") == "post_instruction" for x in self._rp)
         # TEST ONLY (tests/gpu_replay_identity.py): base's rows may carry the very method a setting replays, so Delta must be exactly 0
-        self._rp_identity_test = bool(cc.get("replay_identity_test", False))
+        self._rp_identity_test = bool(cc.get("replay_identity_test", False)); self._rp_base_law_bad = 0; self._rp_base_law_rows = 0
         if self._rp:
             if self.mode != "trunk":
                 raise ValueError("coupled.replay is a trunk re-run")
@@ -673,8 +673,11 @@ class VocabVFDModelRunner(GPUModelRunner):
             if cand is None or k is not None or p is not None:
                 raise RuntimeError("coupled sampling: no candidate set from the runner this step, or the request carries its own top-k/top-p "
                                    "(issue requests with top_k=-1, top_p=1.0; the runner applies the deployed warp)")
-            if not self.input_batch.sampling_metadata.no_penalties:
-                raise NotImplementedError("coupled sampling with request penalties: no paper law has one (the Qwen card cell is out of scope)")
+            # REQUEST PENALTIES (11-13, Hen: the Qwen card cell, presence 1.5): only under prewarp_penalties, where the runner applied them
+            # before its warp, so the candidates, the logits gathered here and every QFD / CD / ARGS decision already carry them (and the
+            # sampler skipped its own penalty step); without it vLLM's sampler would penalise after the warp, a different law
+            if not self.input_batch.sampling_metadata.no_penalties and not self.prewarp_penalties:
+                raise NotImplementedError("coupled sampling with request penalties needs vocab_vfd.prewarp_penalties (penalties before the warp)")
             seed_, pos_, valid, gen, slots = self._cs_rows(n)
             keys = C.row_keys(seed_, pos_)
             idx, keep, zc, raw, T, none, zc_all, piT, redo = cand
@@ -688,6 +691,12 @@ class VocabVFDModelRunner(GPUModelRunner):
                         raise RuntimeError("replay: this step carries no setting hidden states (the extra forwards did not run)")
                     h0 = self._rp_h0; self._rp_h0 = None
                     pi_ = self._rp_logp(h0)
+                    if self._rp_identity_test:
+                        # TEST ONLY (11-13): base's law rebuilt by _rp_logp must equal the law the trunk samples from, bit for bit (same
+                        # candidates, same log-probabilities; with request penalties this checks they enter both identically)
+                        lt = torch.log_softmax(torch.where(keep, raw.float() / T, torch.full_like(raw, float("-inf"), dtype=torch.float32)), dim=1)
+                        same = (pi_[0] == idx).all(dim=1) & ((pi_[1] == lt) | (torch.isinf(pi_[1]) & torch.isinf(lt))).all(dim=1)
+                        self._rp_base_law_bad += int((valid & ~same).sum()); self._rp_base_law_rows += int(valid.sum())
                     C.replay_step(self._cs, slots, valid, idx, col, pi_, [self._rp_logp(h) for h in hs], V=logits.shape[1])
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
@@ -704,6 +713,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         token is in its support by construction, and a null setting is identical to base."""
         from .steering_ops import candidate_warp, warp_candidates_m
         lg = self._rp_lm(h)
+        # 11-13: the request's penalties exactly as the trunk applied them to base's rows this step (same metadata, same fp32 op), so base
+        # through this function still reproduces the trunk's law bit for bit and each setting's law carries the same penalty on the shared prefix
+        if self.prewarp_penalties:
+            lg = self._penalized(lg)
         R, V = lg.shape; T = max(self.prewarp_temp, 1e-5); k = self.prewarp_top_k; p = self.prewarp_top_p
         M = warp_candidates_m(V, k, self.fast_prewarp_m)
         raw, idx0 = torch.topk(lg, M, dim=1, sorted=True)
@@ -1165,8 +1178,9 @@ class VocabVFDModelRunner(GPUModelRunner):
 
         self.sampler.apply_penalties = apply_penalties
 
-    def _apply_request_penalties(self, logits):
-        """the request's penalties, exactly as vLLM's sampler would apply them, before the runner's warp; returns fp32 logits"""
+    def _penalized(self, logits):
+        """the request's penalties on [R, V] logits, exactly as vLLM's sampler would apply them; fp32 copy (no state change; the input
+        unchanged when no request has a penalty)"""
         md = self.input_batch.sampling_metadata
         if md.no_penalties:
             return logits
@@ -1174,10 +1188,37 @@ class VocabVFDModelRunner(GPUModelRunner):
         out = md.output_token_ids
         if logits.shape[0] != len(out):
             raise NotImplementedError("prewarp_penalties: logits rows != requests (speculative decoding is not supported)")
+        # INHERITED OUTPUT (11-13, coupled QFD branches under the Qwen card law): a branch continues base's request from its fork with
+        # prompt = base's prompt + base's tokens up to the fork, so vLLM would count those tokens as PROMPT and the presence / frequency
+        # penalty would forget them. A request with extra_args vs_pen_prefix = k counts its prompt's last k tokens as output, so its
+        # penalty history is exactly the trunk's (repetition, which reads prompt and output alike, is unchanged)
+        ids = self.input_batch.req_ids[:len(out)]; aug = None
+        for i, r in enumerate(ids):
+            k = self._pen_prefix(r)
+            if k:
+                if aug is None: aug = list(out)
+                aug[i] = list(self.requests[r].prompt_token_ids[-k:]) + list(out[i])
         from vllm.v1.sample.ops.penalties import apply_all_penalties
         logits = logits.to(torch.float32, copy=True)
-        logits = apply_all_penalties(logits, md.prompt_token_ids, md.presence_penalties, md.frequency_penalties,
-                                     md.repetition_penalties, out)
+        return apply_all_penalties(logits, md.prompt_token_ids, md.presence_penalties, md.frequency_penalties,
+                                   md.repetition_penalties, out if aug is None else aug)
+
+    def _pen_prefix(self, rid) -> int:
+        k = self._pen_prefix_cache.get(rid)
+        if k is None:
+            st = self.requests[rid]
+            ea = (getattr(st.sampling_params, "extra_args", None) or {}) if st.sampling_params else {}
+            k = int(ea.get("vs_pen_prefix", 0))
+            if not 0 <= k <= len(st.prompt_token_ids or []):
+                raise ValueError(f"request {rid}: vs_pen_prefix {k} outside [0, prompt length]")
+            self._pen_prefix_cache[rid] = k
+        return k
+
+    def _apply_request_penalties(self, logits):
+        """the request's penalties, exactly as vLLM's sampler would apply them, before the runner's warp; returns fp32 logits"""
+        if self.input_batch.sampling_metadata.no_penalties:
+            return logits
+        logits = self._penalized(logits)
         self._pen_applied = True
         self._pen_steps += 1
         return logits
