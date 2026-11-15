@@ -1404,8 +1404,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         from .steering_ops import candidate_warp, warp_candidates_m
         R, V = logits.shape
         T = max(self.prewarp_temp, 1e-5); k = self.prewarp_top_k; p = self.prewarp_top_p
-        if (k <= 0 or k >= V) and p >= 1.0:
+        if (k <= 0 or k >= V) and p >= 1.0 and not self.coupled_on:
             return None                                                   # no warp: the support is the vocabulary, nothing to gain
+        # 11-15 (Hen: top-p ablation at 0.99 / 1.0): coupled sampling draws on THIS candidate set, so with no warp (top-p 1, no top-k) it is the
+        # whole vocabulary (vocab_vfd.fast_prewarp_m >= V); a smaller set would leave rows to the 'redo' count, which coupled sampling cannot redo
         M = warp_candidates_m(V, k, self.fast_prewarp_m)
         raw, idx0 = torch.topk(logits, M, dim=1, sorted=True)             # descending; w = raw.float()/T is monotone in raw
         vals = raw.float() / T
