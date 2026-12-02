@@ -697,7 +697,7 @@ class VocabVFDModelRunner(GPUModelRunner):
                         lt = torch.log_softmax(torch.where(keep, raw.float() / T, torch.full_like(raw, float("-inf"), dtype=torch.float32)), dim=1)
                         same = (pi_[0] == idx).all(dim=1) & ((pi_[1] == lt) | (torch.isinf(pi_[1]) & torch.isinf(lt))).all(dim=1)
                         self._rp_base_law_bad += int((valid & ~same).sum()); self._rp_base_law_rows += int(valid.sum())
-                    C.replay_step(self._cs, slots, valid, idx, col, pi_, [self._rp_logp(h) for h in hs], V=logits.shape[1])
+                    C.replay_step(self._cs, slots, valid, idx, col, pi_, [self._rp_logp(h) for h in hs], V=logits.shape[1], keys=keys, gen=gen)
             else:
                 col = C.own_step(self._cs, slots, valid, idx, keep, raw, T, s, g, fallback_rows=none)
             # after the step's snapshot (taken inside trunk_step / own_step): rows the candidate set could not decide exactly
@@ -723,8 +723,10 @@ class VocabVFDModelRunner(GPUModelRunner):
         lse = torch.logsumexp(lg.float() / T, dim=-1, keepdim=True) if (k <= 0 and p < 1.0) else None
         _, idx, keep, redo = candidate_warp(raw.float() / T, idx0, k, p, V, lse)
         raw_c = lg.gather(1, idx)
-        logp = torch.log_softmax(torch.where(keep, raw_c.float() / T, torch.full_like(raw_c, float("-inf"), dtype=torch.float32)), dim=1)
-        return idx, logp, redo
+        sfin = torch.where(keep, raw_c.float() / T, torch.full_like(raw_c, float("-inf"), dtype=torch.float32))
+        logp = torch.log_softmax(sfin, dim=1)
+        # 12-02: also the final logits (the sampler's score), for the in-batch coupled pick
+        return idx, logp, redo, sfin
 
     def _kv_clone(self) -> dict:
         """a zeroed copy of every KV / Mamba state storage, each layer's view rebuilt on its storage's copy (vas_q's rule: one copy per

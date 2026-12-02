@@ -281,3 +281,65 @@ def test_replay_log_survival_is_the_papers_final_dr():
     # floored form (the old record) can only be >= the final one
     old = st.rp_d[slots, 0] - st.rp_L[slots, 0]
     assert bool((old >= st.rp_ls[slots, 0] - 1e-6).all())
+
+
+# ---------------------------------------------------------------------------------------------- 12-02 in-batch retention (first mismatch)
+def test_inbatch_qfd_generic_pick_equals_the_fork():
+    idx, keep, zc, raw = _case()
+    R, M = idx.shape; T = 0.7
+    thr = [math.log(a / (1 - a)) for a in [0.05, 0.25, 0.45, 0.65, 0.85]]
+    st = C.CoupledState("cpu", thr)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(R)]); valid = torch.ones(R, dtype=torch.bool)
+    fin = torch.where(keep, raw / T, torch.full_like(raw, float("-inf")))
+    for step in range(3):
+        C.trunk_step(st, slots, valid, torch.full((R,), step, dtype=torch.long), idx, keep, zc, raw, T, fin, C.gumbel(_keys(R, pos0=20 + step), idx))
+    assert torch.equal(st.qa_mis[slots], st.fork_gen[slots])
+    assert bool((st.qa_mis[slots] >= 0).any()) and bool((st.qa_mis[slots] < 0).any())
+
+
+def test_inbatch_cd_and_args_first_mismatch():
+    idx, keep, zc, raw = _case(R=64, M=40, seed=5)
+    raw = raw.to(torch.bfloat16); T = 1.0; betas = [5.0, 1.0, 0.1]; ws = [0.001, 1.0, 2.0]
+    st = C.CoupledState("cpu", [0.0], cd_betas=betas, args_ws=ws, args_k=10)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(64)]); valid = torch.ones(64, dtype=torch.bool)
+    fin = torch.where(keep, raw.float() / T, torch.full_like(raw, float("-inf"), dtype=torch.float32))
+    full = torch.cat([raw.float(), torch.randn(64, 200)], 1); piT = torch.softmax(full / T, 1)[:, :raw.shape[1]]
+    want_cd = torch.full((64, 3), -1.0, dtype=torch.float64); want_ar = torch.full((64, 3), -1.0, dtype=torch.float64)
+    for step in range(3):
+        g = C.gumbel(_keys(64, pos0=30 + step), idx)
+        y = C.trunk_step(st, slots, valid, torch.full((64,), step, dtype=torch.long), idx, keep, zc.masked_fill(~keep, float("inf")), raw, T, fin,
+                         g, zc_all=zc, piT_full=piT)
+        for b, beta in enumerate(betas):
+            own = C.argmax_min_id(_runner_cd_logits(raw, keep, zc, beta, T) + g, idx)     # what CD's own run samples under the same noise
+            m = (own != y) & (want_cd[:, b] < 0); want_cd[m, b] = step
+        for j, w in enumerate(ws):
+            m = (_runner_args_pick(raw.float(), idx, zc, w, 10, piT) != y) & (want_ar[:, j] < 0); want_ar[m, j] = step
+    assert torch.equal(st.cd_mis[slots], want_cd) and torch.equal(st.ar_mis[slots], want_ar)
+    assert bool((want_cd < 0).any()) and bool((want_cd >= 0).any())
+    r = st.dump()["r0"]
+    assert r["cd"][0]["mis_gen"] == int(want_cd[0, 0]) and r["args"][2]["mis_gen"] == int(want_ar[0, 2]) and "mis_gen" in r["alpha"][0]
+
+
+def test_inbatch_replay_first_mismatch():
+    idx, keep, zc, raw = _case(R=32, M=24, seed=11)
+    V = 1000; T = 1.0; R = 32
+    st = C.CoupledState("cpu", [], n_replay=3)
+    slots = torch.tensor([st.slot(f"r{i}") for i in range(R)]); valid = torch.ones(R, dtype=torch.bool)
+    fin = torch.where(keep, raw / T, torch.full_like(raw, float("-inf")))
+    noredo = torch.zeros(R, dtype=torch.bool); perm = torch.randperm(24)
+    want = torch.full((R,), -1.0, dtype=torch.float64)
+    for step in range(4):
+        keys = _keys(R, pos0=40 + step); y_col = C.argmax_min_id(fin + C.gumbel(keys, idx), idx)
+        logp = torch.log_softmax(fin, 1)
+        pi = (idx, logp, noredo, fin)
+        null = (idx[:, perm], logp[:, perm], noredo, fin[:, perm])                       # base's law, candidates reordered
+        f2 = torch.where(keep, (raw + 0.8 * torch.randn(raw.shape, generator=torch.Generator().manual_seed(step))) / T, torch.full_like(raw, float("-inf")))
+        other = (idx, torch.log_softmax(f2, 1), noredo, f2)
+        half = valid.clone(); half[::2] = step % 2 == 0                                   # some rows invalid on odd steps
+        C.replay_step(st, slots, half, idx, y_col, pi, [null, other, pi], V, keys=keys, gen=torch.full((R,), step, dtype=torch.long))
+        own = C.argmax_min_id(f2 + C.gumbel(keys, idx), idx)
+        m = half & (own != y_col) & (want < 0); want[m] = step
+    assert bool((st.rp_base_mis[slots] == -1).all()) and bool((st.rp_mis[slots, 0] == -1).all()) and bool((st.rp_mis[slots, 2] == -1).all())
+    assert torch.equal(st.rp_mis[slots, 1], want) and bool((want >= 0).any())
+    r = st.dump()["r1"]
+    assert r["replay_base_mis_gen"] == -1 and r["replay"][1]["mis_gen"] == int(want[1])

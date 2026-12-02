@@ -64,6 +64,23 @@ def argmax_min_id(s: torch.Tensor, ids: torch.Tensor) -> torch.Tensor:
     return (ids == first).to(torch.int8).argmax(dim=1)
 
 
+def coupled_pick(score: torch.Tensor, ids: torch.Tensor, keys: torch.Tensor) -> torch.Tensor:
+    """12-02: the token id the coupled sampler draws from final logits `score` [R, M] (-inf off the support) at candidate ids [R, M], under the
+    row's counter noise: argmax (score + G(keys, ids)), ties smallest id -- the sampler's own rule (trunk_step / own_step)"""
+    col = argmax_min_id(score + gumbel(keys, ids), ids)
+    return ids.gather(1, col[:, None]).squeeze(1)
+
+
+def first_mismatch(field: torch.Tensor, slots, valid, gen, miss: torch.Tensor) -> None:
+    """12-02: field[slots] [R, K] (or [R]) holds -1 until the first valid step with miss [R, K]; then that step's generated-token index"""
+    if field.dim() == 1:
+        cur = field[slots]; m = valid & miss & (cur < 0)
+        field[slots] = torch.where(m, gen.double(), cur)
+        return
+    cur = field[slots]; m = valid.unsqueeze(1) & miss & (cur < 0)
+    field[slots] = torch.where(m, gen.double().unsqueeze(1).expand_as(cur), cur)
+
+
 class CoupledState:
     """per-request statistics on the GPU, in slots that are never reused within an engine's life (dumped, then cleared).
     PACKED: every field is a column (or column block) of ONE float64 matrix F (counts, flags and token ids are exact in float64), plus the
@@ -87,7 +104,12 @@ class CoupledState:
                         ("fork_lmu_tok", A, 0.0), ("fork_lpi_tok", A, 0.0),
                         ("cd_d", B, 0.0), ("cd_L", B, 0.0), ("ar_d", W, 0.0), ("ar_L", W, 0.0),
                         ("rp_d", S, 0.0), ("rp_L", S, 0.0), ("rp_z", S, 0.0), ("rp_redo", S, 0.0),
-                        ("rp_ls", S, 0.0), ("rp_lsmax", S, float("-inf"))]
+                        ("rp_ls", S, 0.0), ("rp_lsmax", S, float("-inf")),
+                        # 12-02 IN-BATCH RETENTION: first generated-token index at which the token the coupled sampler would pick from a
+                        # method's law (same counter noise as base's step) differs from base's token; -1 = never (retained in batch).
+                        # cd / args / replay settings / QFD through the same generic pick (qa_mis), and base's own law rebuilt by the
+                        # replay (rp_base_mis, must stay -1: the check that the pick reproduces base's sampler)
+                        ("cd_mis", B, -1.0), ("ar_mis", W, -1.0), ("rp_mis", S, -1.0), ("qa_mis", A, -1.0), ("rp_base_mis", 1, -1.0)]
         self.C = sum(w for _, w, _ in self._layout)
         self.slot_of: dict[str, int] = {}
         self.F = None; self.cap = 0
@@ -96,7 +118,7 @@ class CoupledState:
     def _views(self, F, prefix=""):
         c = 0
         for name, w, _ in self._layout:
-            setattr(self, prefix + name, F[:, c] if w == 1 and name in ("lpi", "own_lmu", "nfb", "nsteps", "redo") else F[:, c:c + w])
+            setattr(self, prefix + name, F[:, c] if w == 1 and name in ("lpi", "own_lmu", "nfb", "nsteps", "redo", "rp_base_mis") else F[:, c:c + w])
             c += w
 
     def _grow(self, n):
@@ -129,18 +151,20 @@ class CoupledState:
             col[name] = F[s, c:c + w].tolist(); c += w
         r = {"lpi": col["lpi"][0], "own_lmu": col["own_lmu"][0], "n_fallback": int(col["nfb"][0]), "steps": int(col["nsteps"][0]),
              "chk": int(chk[s]), "redo_steps": int(col["redo"][0])}
+        if self.S:
+            r["replay_base_mis_gen"] = int(col["rp_base_mis"][0])
         if self.B:
-            r["cd"] = [{"d": col["cd_d"][b], "L": col["cd_L"][b]} for b in range(self.B)]
+            r["cd"] = [{"d": col["cd_d"][b], "L": col["cd_L"][b], "mis_gen": int(col["cd_mis"][b])} for b in range(self.B)]
         if self.S:
             r["replay"] = [{"d": col["rp_d"][j], "L": col["rp_L"][j], "zeros": int(col["rp_z"][j]), "redo_steps": int(col["rp_redo"][j]),
-                            "log_survival": col["rp_ls"][j], "max_step_log_survival": col["rp_lsmax"][j]}
+                            "log_survival": col["rp_ls"][j], "max_step_log_survival": col["rp_lsmax"][j], "mis_gen": int(col["rp_mis"][j])}
                            for j in range(self.S)]
         if self.W:
-            r["args"] = [{"d": col["ar_d"][w], "L": col["ar_L"][w]} for w in range(self.W)]
+            r["args"] = [{"d": col["ar_d"][w], "L": col["ar_L"][w], "mis_gen": int(col["ar_mis"][w])} for w in range(self.W)]
         if self.A:
             r["alpha"] = [{"forked": col["coupled"][a] < 0.5, "fork_gen": int(col["fork_gen"][a]), "fork_tok": int(col["fork_tok"][a]),
                            "lmu": col["lmu"][a], "lpi_at_fork": col["lpi_at_fork"][a], "fork_lmu_tok": col["fork_lmu_tok"][a],
-                           "fork_lpi_tok": col["fork_lpi_tok"][a]} for a in range(self.A)]
+                           "fork_lpi_tok": col["fork_lpi_tok"][a], "mis_gen": int(col["qa_mis"][a])} for a in range(self.A)]
         return r
 
     def dump(self) -> dict:
@@ -180,7 +204,7 @@ def _checksum(s_final, idx, keep):
     return torch.where(keep, bits * w, torch.zeros_like(bits)).sum(dim=1)
 
 
-def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full):
+def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full, g=None, gen=None):
     """CD (beta) and ARGS (w) along base's own token: Delta_t = log mu(y) - log pi(y) and log Lambda_t, with each method's law built
     exactly as the runner's cd / args modes build it (CD: raw + (T V / beta) in the logits' dtype, then / T; ARGS: top-K of the
     untruncated pi_T, argmax pi_T + w V, ties smallest id). V = sigmoid(-z) at the candidates (z unmasked)."""
@@ -197,6 +221,10 @@ def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, p
         v = valid.unsqueeze(1)
         st.cd_d[slots] = st.cd_d[slots] + torch.where(v, d.double(), torch.zeros_like(d, dtype=torch.float64))
         st.cd_L[slots] = st.cd_L[slots] + torch.where(v, L.double(), torch.zeros_like(L, dtype=torch.float64))
+        if g is not None:
+            # 12-02: CD's coupled pick on its own final logits s_cd (the law its own run samples), base's noise
+            miss = torch.stack([argmax_min_id(s_cd[:, :, b] + g, idx) != y_col for b in range(st.B)], dim=1)
+            first_mismatch(st.cd_mis, slots, valid, gen, miss)
     if st.W:
         K = min(st.args_k, raw.shape[1])
         kth = torch.topk(raw, K, dim=1).values[:, -1:]
@@ -214,6 +242,8 @@ def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, p
         v = valid.unsqueeze(1)
         st.ar_d[slots] = st.ar_d[slots] + torch.where(v, d, torch.zeros_like(d))
         st.ar_L[slots] = st.ar_L[slots] + torch.where(v, L, torch.zeros_like(L))
+        if gen is not None:
+            first_mismatch(st.ar_mis, slots, valid, gen, ~hit)                      # 12-02: ARGS is greedy: its pick is its token
 
 
 def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_final, g, zc_all=None, piT_full=None):
@@ -230,7 +260,7 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     if st.B or st.W:
         if zc_all is None or (st.W and piT_full is None):
             raise RuntimeError("trunk_step: CD/ARGS statistics need the unmasked z and (ARGS) the untruncated pi_T at the candidates")
-        _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full)
+        _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, piT_full, g=g, gen=gen)
     if st.A == 0:
         _own_update(st, slots, valid, logpi.gather(1, y_col[:, None]).squeeze(1).double(), None, None)
         return y_col
@@ -246,6 +276,14 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     first = torch.where((sa == smax) & safe, ida, torch.full_like(ida, big)).min(dim=1, keepdim=True).values
     surv_col = (ida == first).to(torch.int8).argmax(dim=1)                           # [R,A]
     tok_col = torch.where(none, fb_col.unsqueeze(1), surv_col)                       # QFD's token under the same noise
+    # 12-02: the same decision through coupled_pick on QFD's final logits (check 2 of the in-batch retention: must equal the fork)
+    cols_ = torch.arange(idx.shape[1], device=idx.device).view(1, -1)
+    qmiss = []
+    for a in range(st.A):
+        sq = torch.where(safe[:, :, a], s_final, torch.full_like(s_final, float("-inf")))
+        sq = torch.where(none[:, a:a + 1], torch.where(cols_ == fb_col.view(-1, 1), torch.zeros_like(s_final), torch.full_like(s_final, float("-inf"))), sq)
+        qmiss.append(argmax_min_id(sq + g, idx) != y_col)
+    first_mismatch(st.qa_mis, slots, valid, gen, torch.stack(qmiss, dim=1))
     same = tok_col == y_col.unsqueeze(1)
     # mu_alpha on the support: pi renormalised over the survivors, or a point mass on the fallback
     lpa = torch.where(safe, logpi.unsqueeze(2), torch.full_like(safe, float("-inf"), dtype=logpi.dtype))
@@ -272,18 +310,24 @@ def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, zc, raw, T, s_fin
     return y_col
 
 
-def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V):
+def replay_step(st: CoupledState, slots, valid, idx, y_col, pi, mus, V, keys=None, gen=None):
     """one replay step. Base's row is bit-identical to its recorded pass (checksums), and each setting ran its own forward on the same
     prefix in the same step. pi and every mu are (cand idx [R,M], logp [R,M] (-inf off the support), redo [R]) from ONE function, the
     candidate path the trunk samples base from. Accumulates Delta = log mu(y) - log pi(y), log Lambda over pi's support, genuine zeros
     (base's token outside mu's support), and rows whose nucleus the candidates could not decide."""
-    pidx, plogp, _ = pi
+    pidx, plogp = pi[0], pi[1]
     y_tok = idx.gather(1, y_col[:, None])                                               # [R,1] base's sampled token id
     hit = pidx == y_tok
     lpy = torch.where(hit, plogp, torch.full_like(plogp, float("-inf"))).max(dim=1).values.double()
     st.rp_bad += (valid & torch.isinf(lpy)).sum()                                      # must stay 0: base's token is in its own support
     supp = torch.isfinite(plogp)
-    for j, (midx, mlogp, mredo) in enumerate(mus):
+    if keys is not None:
+        # 12-02 check 1: base's own law rebuilt here (final logits pi[3]) through the same pick must give base's token at every step
+        first_mismatch(st.rp_base_mis, slots, valid, gen, coupled_pick(pi[3], pidx, keys) != y_tok.squeeze(1))
+    for j, mu in enumerate(mus):
+        midx, mlogp, mredo = mu[0], mu[1], mu[2]
+        if keys is not None:
+            first_mismatch(st.rp_mis[:, j], slots, valid, gen, coupled_pick(mu[3], midx, keys) != y_tok.squeeze(1))
         full = torch.full((midx.shape[0], V), float("-inf"), dtype=mlogp.dtype, device=mlogp.device).scatter_(1, midx, mlogp)
         lmy = full.gather(1, y_tok).squeeze(1).double()
         zero = torch.isinf(lmy)
