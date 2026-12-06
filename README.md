@@ -33,7 +33,7 @@ pip install "value-steer[vllm]"
 from value_steer.qfd import QHead, generate, make_engine
 
 # a head of the paper: SALAD-Bench (harmful requests) x Gemma 4 E4B
-head = QHead.from_pretrained("HenDav/qfd-salad-gemma")
+head = QHead.from_pretrained("HenDav/qfd-q-salad-gemma-4-e4b")
 print(head.levels, head.failure_thresholds, head.config["sampling"])
 
 llm = make_engine(head.config["base_model"], head, max_model_len=4896,
