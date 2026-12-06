@@ -46,7 +46,9 @@ for o in outs:
 
 `make_engine` returns a vLLM `LLM` with QFD's sampler installed (vLLM 0.19.1, in-process engine,
 prefix caching off); the head's `config.json` carries the sampling law it was calibrated under, which
-QFD filters. Train a head for your own model and criterion:
+QFD filters. The coupling is exact given the logits; token-for-token reproduction of a run also needs the
+same batch, engine settings and GPU type, because vLLM's kernels change the last bits of the logits with
+the batch. Train a head for your own model and criterion:
 
 ```python
 from value_steer.qfd import cache, capture_engine, collect_features, train_q_head

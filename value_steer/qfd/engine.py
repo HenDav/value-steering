@@ -17,9 +17,12 @@ request from its fork under the filter. The result is an exact sample from QFD's
 base model's sample of the same seed; QFD's generation equals the base generation exactly when it never
 forks.
 
-Reproducibility: the base pass of a request depends on its seed and on the engine's numerics. vLLM's
-kernels can change the last bits of the logits with the batch composition, so the same prompt and seed in
-different batches can, rarely, give different tokens. Prefix caching must be off.
+Reproducibility: the noise is exact and batch-independent, but vLLM's kernels change the last bits of the
+logits with the batch composition and the engine settings, and a sampled trajectory amplifies that. The same
+prompt and seed reproduce token for token only in the same batch on the same engine settings and GPU type
+(measured on an H100: generate() on a 157-prompt shard with all five levels reproduced a recording made
+with the same engine 785/785; the same prompts alone gave other tokens for 2 of 4 base generations, and one
+level at a time changed the continuations after the forks). Prefix caching must be off.
 """
 from __future__ import annotations
 
