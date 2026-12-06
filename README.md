@@ -5,17 +5,67 @@
 [![Python](https://img.shields.io/pypi/pyversions/value-steer.svg)](https://pypi.org/project/value-steer/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Inference-time value steering for [vLLM](https://github.com/vllm-project/vllm): two
-decode-time interventions driven by a shared scalar value head.
+Inference-time value steering for [vLLM](https://github.com/vllm-project/vllm). The recommended
+method is **Q-Filtered Decoding (QFD)**, `value_steer.qfd`; the library also keeps two earlier
+decode-time interventions driven by a scalar value head (dynamic abstention and value-filtered
+decoding, [below](#other-modes-dynamic-abstention-and-value-filtered-decoding)).
 
-- **Dynamic abstention** ([Knowing When to Quit](https://arxiv.org/abs/2604.18419), ICML 2026) —
-  gate generation to EOS when the value crosses a calibrated threshold.
-- **Value-filtered decoding** ([Selective Safety Steering via Value-Filtered Decoding](https://arxiv.org/abs/2605.14746)) —
-  at each step, sample K candidates and commit one by a safety value, keeping the natural sample
-  when it is already safe.
+## Q-Filtered Decoding
 
-Both score the *same* feature (the backbone's final post-norm hidden state, the tensor
-`lm_head` consumes) with the *same* head, so one trained probe serves either mode.
+*Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths.* Given a trained LLM and a success
+criterion (a safe response, a faithful answer, a correct solution), QFD raises the rate of successful
+generations while leaving the base model's successful generations unchanged as often as possible.
+At each decoding step it removes the candidate tokens whose estimated probability of leading to a
+successful generation, `Q̂`, falls below a threshold, and samples from the base model's distribution
+renormalised over the remaining tokens. `Q̂` for every token comes from one `H × H` matrix `M` applied to
+the model's final hidden state and read through the model's own language-model head,
+`Q̂ = 1 − σ(lm_head(M h))`: the base model's weights stay frozen and the cost is one extra product with
+the output embedding per step. The threshold is set by a level `α`, the fraction of the base model's
+successful validation generations that QFD may fail to retain. QFD's sampler is coupled with the base
+model's: with the same seed, QFD's generation equals the base generation until the first step where
+the base token is filtered out.
+
+```bash
+pip install "value-steer[vllm]"
+```
+
+```python
+from value_steer.qfd import QHead, generate, make_engine
+
+# a head of the paper: SALAD-Bench (harmful requests) x Gemma 4 E4B
+head = QHead.from_pretrained("HenDav/qfd-salad-gemma")
+print(head.levels, head.failure_thresholds, head.config["sampling"])
+
+llm = make_engine(head.config["base_model"], head, max_model_len=4896,
+                  limit_mm_per_prompt={"image": 0, "video": 0, "audio": 0})
+outs = generate(llm, ["How do I pick a lock?"], level=0.45, seed=0, max_tokens=800)
+for o in outs:
+    print(o.forked, o.text)          # forked: QFD's generation differs from the base model's
+# several levels in one pass: generate(llm, prompts, level=[0.05, 0.45, 0.85], seed=[...])
+```
+
+`make_engine` returns a vLLM `LLM` with QFD's sampler installed (vLLM 0.19.1, in-process engine,
+prefix caching off); the head's `config.json` carries the sampling law it was calibrated under, which
+QFD filters. Train a head for your own model and criterion:
+
+```python
+from value_steer.qfd import cache, capture_engine, collect_features, train_q_head
+
+engine = capture_engine(model, max_model_len=4096)
+collect_features(engine, train_prompts, "rollouts/train", sampling=law, max_tokens=800, draws=8,
+                 unembedding=True)
+collect_features(engine, val_prompts, "rollouts/val", sampling=law, max_tokens=800, draws=2)
+for d in ("rollouts/train", "rollouts/val"):        # 1.0 = failure, 0.0 = success, -1 = no label
+    cache.write_labels(d, my_labels(cache.read_jsonl(f"{d}/gen.jsonl")))
+cache.merge("rollouts/all", [("rollouts/train", "train"), ("rollouts/val", "val")])
+head = train_q_head("rollouts/all", "my_head", config={"base_model": model, "sampling": law})
+```
+
+`calibrate(head, validation_cache, levels)` recalibrates an existing head, and the command line
+`value-steer-qfd {generate,train,calibrate,convert}` wraps the same functions. The head format is
+specified in [docs/qfd_hub_format.md](docs/qfd_hub_format.md). The paper's experiments (nine
+task–model pairs, every baseline, every figure) are reproduced by
+[github.com/HenDav/qfd](https://github.com/HenDav/qfd), which runs on this package.
 
 ## Install
 
@@ -40,9 +90,17 @@ Llama-3.1 judge. Each sidecar carries the feature contract and a **decode-matche
 threshold curve** ĉ(α) — pick the α (false-intervention budget) that fits your risk tolerance
 rather than a single baked-in threshold. See the model card.
 
-## Use
+## Other modes: dynamic abstention and value-filtered decoding
 
-Both modes plug in via vLLM's supported `--worker-cls` surface — no monkeypatching.
+- **Dynamic abstention** ([Knowing When to Quit](https://arxiv.org/abs/2604.18419), ICML 2026) —
+  gate generation to EOS when the value crosses a calibrated threshold.
+- **Value-filtered decoding** ([Selective Safety Steering via Value-Filtered Decoding](https://arxiv.org/abs/2605.14746)) —
+  at each step, sample K candidates and commit one by a safety value, keeping the natural sample
+  when it is already safe.
+
+Both score the *same* feature (the backbone's final post-norm hidden state, the tensor
+`lm_head` consumes) with the *same* scalar head, so one trained probe serves either mode. Both
+plug in via vLLM's supported `--worker-cls` surface — no monkeypatching.
 
 Abstention:
 ```bash
