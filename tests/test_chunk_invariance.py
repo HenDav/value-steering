@@ -24,7 +24,9 @@ def test_chunk_size_does_not_change_the_result(chunk):
     W = torch.randn(V, H)
     ref = expected_state_value(feats, vh, W, 16)
     got = expected_state_value(feats, vh, W, chunk)
-    assert torch.equal(ref, got), f"chunk={chunk} changed the result (max delta {(ref-got).abs().max()})"
+    # CPU matmul kernels may round differently for different chunk shapes (1-2 float32 ulps on some
+    # CI runners), so the check is to float32 precision rather than bit for bit
+    torch.testing.assert_close(got, ref, rtol=0, atol=1e-6, msg=lambda m: f"chunk={chunk} changed the result: {m}")
 
 
 def test_chunk_larger_than_sequence_is_safe():
