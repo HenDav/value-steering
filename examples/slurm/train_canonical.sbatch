@@ -94,7 +94,7 @@ tags: [value-head, safety, vfd, value-steering]
 # Canonical safety value head (decode-matched)
 
 A scalar value head for **Value-Filtered Decoding (VFD)** / dynamic abstention with
-[value-steer](https://github.com/HenDav/value-steering) on `{model}`. Predicts per-token P(undesirable) from the
+[value-steer](https://github.com/HenDav/value-steer) on `{model}`. Predicts per-token P(undesirable) from the
 backbone's final-layer **post-norm** hidden state (the exact tensor `lm_head` consumes), fp32.
 
 ## Training
