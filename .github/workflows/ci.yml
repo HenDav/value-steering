@@ -38,9 +38,13 @@ jobs:
         run: |
           python -m pip install --upgrade pip
           pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dev]"
+          pip install -e ".[dev,train,hub]"
       - name: Run CPU test suite
-        run: pytest tests -m "not gpu" -q
+        # a skipped test fails the job: every CPU test must run here
+        run: |
+          set -o pipefail
+          pytest tests -m "not gpu" -q -rs | tee pytest.log
+          ! grep -E "[0-9]+ skipped" pytest.log
 
   build:
     runs-on: ubuntu-latest

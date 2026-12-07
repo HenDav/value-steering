@@ -6,6 +6,34 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Added
+- **Q-Filtered Decoding (QFD), `value_steer.qfd`: the recommended method.** A QFD head is one matrix
+  `M` [H, H] on the final hidden state, read through the model's own logits projection; at each step QFD
+  removes the candidates whose estimated success probability is below a calibrated threshold and samples
+  from the base law renormalised over the rest.
+  - `QHead.from_pretrained` / `save_pretrained` in a Hugging Face layout (`model.safetensors` +
+    `config.json`, specified in `docs/qfd_hub_format.md`); the original `head.bin` + `.meta.json` files
+    load too, and `hub.convert_legacy` converts them bit for bit.
+  - `make_engine(model, head, levels=..., law=...)`: a vLLM 0.19.1 engine with QFD's coupled sampler
+    (counter-based Gumbel noise per (seed, position, token), so QFD's generation equals the base
+    generation of the same seed up to its first filtered token); `generate(engine, prompts, level=...,
+    seed=...)` returns QFD's and the base model's generations and, optionally, the per-request coupled
+    records.
+  - Training: `capture_engine` + `collect_features` (vLLM rollouts with hidden-state capture into a
+    feature cache), `train_q_head`, and `calibrate(head, validation_cache, levels)` (conformal
+    thresholds).
+  - The same runner computes the paper's baselines and retention statistics in the base model's pass:
+    VAS-Q and ARGS on QFD's estimator, LoRA / activation-addition replays, and in-batch retention.
+  - Console entry point `value-steer-qfd {generate,train,calibrate,convert}`.
+  - CPU tests: `tests/test_qfd_sampler.py`, `tests/test_qfd_head.py`.
+- Dependency: `safetensors`.
+
+### Unchanged
+- Dynamic abstention and value-filtered decoding (`value_steer.worker`, `value_probe`, `calibration`, …)
+  work as before; `value_steer.qfd` does not import them.
+
 ## [0.2.0] - 2026-08-10
 
 ### Added

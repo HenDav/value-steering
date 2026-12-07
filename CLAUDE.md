@@ -6,7 +6,16 @@ code correct.
 
 ## What this is
 
-A vLLM plugin implementing two inference-time interventions driven by one shared scalar value head:
+A vLLM plugin. The recommended method is **Q-Filtered Decoding** (`value_steer/qfd/`): a matrix head
+`M` [H, H] read through the model's own logits projection, a coupled sampler (counter noise; QFD's
+token decided in the base model's step), training and conformal calibration. It is self-contained: it
+does not import the modules of the two earlier modes, and its pure modules (`qfd.coupled`, `qfd.ops`,
+`qfd.head`, `qfd.hub`, `qfd.cache`, `qfd.calibration`, `qfd.train`) import no vLLM; `qfd.runner` and
+`qfd.worker` do, and `qfd.engine` / `qfd.features` import it inside their functions. Changes to the
+runner or the coupled step must keep the paper's recordings bit-identical (tokens, checksums and
+records); the runner raises instead of swallowing errors.
+
+The two earlier inference-time interventions are driven by one shared scalar value head:
 
 - **Dynamic abstention** — gate generation to EOS when the value crosses a calibrated threshold.
 - **Value-filtered decoding (VFD)** — per step, sample K candidates and commit one by the value
