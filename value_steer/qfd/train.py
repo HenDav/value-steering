@@ -108,18 +108,18 @@ def train_q_head(cache_dir: str, out: str | None = None, *, batch_size: int = 64
     count restarts), and training stops when that would happen a fourth time. The defaults are the
     settings of the paper's heads (its DeepMath and FaithEval heads used batch sizes 8 and 16).
 
-    out: where to write the head: a path ending in ".bin" writes the original layout (head.bin +
-    head.bin.meta.json), any other path a directory in the Hugging Face layout; None writes nothing.
-    state_path: the training state after every epoch (default `out`.train_state.pt when `out` ends in
-    ".bin"); a run interrupted between epochs continues from it, and it is removed at the end.
+    out: a directory to write the head to in the Hugging Face layout; None writes nothing.
+    state_path: the training state after every epoch (default `out`/train_state.pt); a run interrupted
+    between epochs continues from it, and it is removed at the end.
     config: descriptive keys of the head's config (base_model, sampling, task, ...).
     Returns the trained, calibrated head (thresholds rounded to 6 decimals, the values QFD runs with), with
-    the original sidecar's meta in `head.train_meta` and the unrounded thresholds in
-    `head.thresholds_unrounded`.
+    the trainer's summary (loss, seed, calibration, discrimination) in `head.train_meta` and the unrounded
+    thresholds in `head.thresholds_unrounded`.
     """
     alphas = [float(a) for a in levels]
-    if state_path is None and out is not None and out.endswith(".bin"):
-        state_path = out + ".train_state.pt"
+    if state_path is None and out is not None:
+        os.makedirs(out, exist_ok=True)
+        state_path = os.path.join(out, "train_state.pt")
 
     random.seed(seed)
     torch.manual_seed(seed)
@@ -214,15 +214,12 @@ def train_q_head(cache_dir: str, out: str | None = None, *, batch_size: int = 64
     exact, calibration, discrimination = calibration_curve(head, unembed, val_set, alphas, device)
     meta = {"loss": "bce", "val_loss": best, "seed": seed, "calibration": calibration,
             "discrimination": discrimination}
-    threshold = exact[alphas.index(0.05)] if 0.05 in alphas else None
     head.config.update(config or {})
     head.set_calibration(calibration["alphas"], calibration["thresholds"])
     head.config["training"] = {**hub.training_info(meta), "batch_size": batch_size, "epochs": epochs,
                                "lr": lr, "warmup_steps": warmup_steps, "patience": patience}
     head.train_meta, head.thresholds_unrounded = meta, exact
-    if out is not None and out.endswith(".bin"):
-        head.save_legacy(out, threshold, meta)
-    elif out is not None:
+    if out is not None:
         head.save_pretrained(out, overwrite=True)
     if state_path is not None and os.path.exists(state_path):
         os.remove(state_path)

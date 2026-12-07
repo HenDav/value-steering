@@ -3,8 +3,7 @@
 A QFD head is the estimator of Q-Filtered Decoding: one matrix `M` (`H × H`, `H` = the base model's
 hidden size) applied to the base model's final, post-norm hidden state `h_t` and read through the
 model's own logits projection. `value_steer.qfd.QHead.from_pretrained` loads this format;
-`QHead.save_pretrained` writes it; `value_steer.qfd.hub.convert_legacy` converts a head from the
-original training files.
+`QHead.save_pretrained` writes it.
 
 ## Files
 
@@ -72,21 +71,3 @@ candidate with the smallest `z` (the highest `Q̂`).
 per-generation maximum of `sigmoid(z)` over the sampled tokens of the base model's `n` successful
 validation generations: at most a fraction `α` of them reach it. The stored thresholds are rounded to
 six decimals; QFD runs with the stored values.
-
-## Original training files
-
-`QHead.from_pretrained` also reads the files the heads were trained into: `<name>.bin`, a torch state
-dict `{"0.weight": M}` (float32 `[H, H]`), next to `<name>.bin.meta.json`, whose
-`meta.calibration.alphas` and `meta.calibration.thresholds` are the levels and thresholds above. To
-convert:
-
-```python
-from value_steer.qfd.hub import convert_legacy
-
-convert_legacy("head.bin", "out_dir", base_model="google/gemma-4-E4B-it", base_model_revision="<sha>",
-               sampling={"temperature": 1.0, "top_k": 64, "top_p": 0.95, "presence_penalty": 0.0},
-               thinking="none", task="...", success_criterion="...")
-```
-
-The matrix is copied bit for bit and the levels and thresholds unchanged. The same is available as
-`value-steer-qfd convert --bin head.bin --out out_dir --base-model ... --sampling '{...}'`.

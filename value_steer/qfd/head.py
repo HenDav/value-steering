@@ -72,8 +72,8 @@ class QHead(nn.Module):
     @classmethod
     def from_pretrained(cls, path_or_repo: str, revision: str | None = None, device=None,
                         **download_kwargs) -> QHead:
-        """Load a head from a Hugging Face model repository id, a local directory in that layout, or
-        an original `.bin` file (with its `.bin.meta.json`). The head is frozen and in eval mode."""
+        """Load a head from a Hugging Face model repository id or a local directory in that layout. The head
+        is frozen and in eval mode."""
         weight, config = hub.load(path_or_repo, revision=revision, **download_kwargs)
         head = cls(int(weight.shape[0]), config)
         with torch.no_grad():
@@ -87,7 +87,3 @@ class QHead(nn.Module):
         """Write the head in the Hugging Face layout (model.safetensors + config.json)."""
         weight = self.net[0].weight.detach().to("cpu", torch.float32)
         hub.write_hub(directory, weight, dict(self.config), overwrite=overwrite)
-
-    def save_legacy(self, bin_path: str, threshold: float | None = None, meta: dict | None = None) -> None:
-        """Write the head in the original layout (`bin_path` + `bin_path`.meta.json)."""
-        hub.write_legacy(bin_path, self.net.state_dict(), threshold, meta or {})

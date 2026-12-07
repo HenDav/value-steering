@@ -60,7 +60,6 @@ Documentation = "https://github.com/HenDav/value-steering#readme"
 
 [project.scripts]
 value-steer-compat = "value_steer.compat_check:_cli"
-value-steer-qfd = "value_steer.qfd.cli:main"
 
 [tool.setuptools.dynamic]
 version = { attr = "value_steer.__version__" }

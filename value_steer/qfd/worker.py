@@ -14,9 +14,13 @@ class QFDWorker(_Worker):
     def init_device(self):
         super().init_device()
         patches.pin_pytorch_top_p()
-        from .runner import QFDModelRunner
         # the model is loaded later, by load_model()
-        self.model_runner = QFDModelRunner(self.vllm_config, self.device)
+        self.model_runner = self.make_runner()
+
+    def make_runner(self):
+        """The model runner (a subclass of QFDModelRunner in a worker subclass)."""
+        from .runner import QFDModelRunner
+        return QFDModelRunner(self.vllm_config, self.device)
 
     # --- calls for llm.collective_rpc (feature capture for the value head's training data)
     def clear_capture(self) -> None:

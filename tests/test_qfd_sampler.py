@@ -1,4 +1,4 @@
-"""QFD sampler, pure parts (CPU): the counter noise, the candidate warp, the coupled step, activation addition.
+"""QFD sampler, pure parts (CPU): the counter noise, the candidate warp, the coupled step.
 
 The reference numbers (KEYS, UNIFORM_BITS, COLUMNS, RECORDS) are the values of the implementation that
 produced the paper's generations, on the same inputs."""
@@ -9,13 +9,7 @@ import pytest
 import torch
 
 from value_steer.qfd import coupled as C
-from value_steer.qfd.ops import (
-    add_steering,
-    candidate_count,
-    candidate_warp,
-    fill_steering_coef,
-    steering_layer_map,
-)
+from value_steer.qfd.ops import candidate_count, candidate_warp
 
 SEEDS = [0, 1, 5956668931626113155, (1 << 63) - 1]
 POSITIONS = [0, 7, 2062, 40959]
@@ -112,8 +106,6 @@ def test_candidate_warp_flags_undecidable_rows():
 
 # ---------------------------------------------------------------- a hand-made two-request batch
 THRESHOLDS = [1.0, -1.0]
-BETAS = [1.0, 0.1]
-WS = [0.5, 2.0]
 VALID = [[True, True], [True, False], [True, True]]
 
 
@@ -125,8 +117,7 @@ def _step(t):
     z = torch.tensor([[0.0, 2.0, -2.0, 0.5], [3.0, 2.0, 1.5, -4.0]]) - 1.5 * t
     s = torch.where(keep, raw, torch.tensor(float("-inf")))
     g = C.gumbel(C.row_keys(torch.tensor([11, 12]), torch.tensor([20 + t, 30 + t])), idx)
-    pi = torch.softmax(raw, dim=1) * 0.9
-    return idx, keep, z, raw, s, g, pi
+    return idx, keep, z, raw, s, g
 
 
 COLUMNS = [[3, 1], [2, 2], [3, 0]]
@@ -138,30 +129,6 @@ RECORDS = json.loads("""{
   "steps": 3,
   "chk": -2905576631158439936,
   "redo_steps": 0,
-  "vasq": [
-   {
-    "d": 0.07594245672225952,
-    "L": 0.6483641862869263,
-    "mis_gen": -1
-   },
-   {
-    "d": -2.9614136815071106,
-    "L": 2.762802839279175,
-    "mis_gen": 0
-   }
-  ],
-  "args": [
-   {
-    "d": -Infinity,
-    "L": 2.5408090353012085,
-    "mis_gen": 0
-   },
-   {
-    "d": -Infinity,
-    "L": 3.0408090949058533,
-    "mis_gen": 0
-   }
-  ],
   "qfd": [
    {
     "forked": false,
@@ -191,30 +158,6 @@ RECORDS = json.loads("""{
    "steps": 2,
    "chk": -4674808280493588480,
    "redo_steps": 0,
-   "vasq": [
-    {
-     "d": 0.06516796350479126,
-     "L": 0.5684243440628052,
-     "mis_gen": -1
-    },
-    {
-     "d": -2.8242838382720947,
-     "L": 2.2082793712615967,
-     "mis_gen": 0
-    }
-   ],
-   "args": [
-    {
-     "d": -Infinity,
-     "L": 1.8605393767356873,
-     "mis_gen": 0
-    },
-    {
-     "d": -Infinity,
-     "L": 2.360539436340332,
-     "mis_gen": 0
-    }
-   ],
    "qfd": [
     {
      "forked": false,
@@ -246,30 +189,6 @@ RECORDS = json.loads("""{
   "steps": 2,
   "chk": 3502309462704652288,
   "redo_steps": 0,
-  "vasq": [
-   {
-    "d": -0.07762086391448975,
-    "L": 0.3031761646270752,
-    "mis_gen": -1
-   },
-   {
-    "d": -1.5269104838371277,
-    "L": 2.2810596227645874,
-    "mis_gen": -1
-   }
-  ],
-  "args": [
-   {
-    "d": -Infinity,
-    "L": 1.109913945198059,
-    "mis_gen": 0
-   },
-   {
-    "d": -Infinity,
-    "L": 1.6099138855934143,
-    "mis_gen": 0
-   }
-  ],
   "qfd": [
    {
     "forked": true,
@@ -299,30 +218,6 @@ RECORDS = json.loads("""{
    "steps": 1,
    "chk": -1114678910856986624,
    "redo_steps": 0,
-   "vasq": [
-    {
-     "d": 0.035308241844177246,
-     "L": 0.09853076934814453,
-     "mis_gen": -1
-    },
-    {
-     "d": 0.2555616497993469,
-     "L": 0.8877878189086914,
-     "mis_gen": -1
-    }
-   ],
-   "args": [
-    {
-     "d": -Infinity,
-     "L": 0.5549569725990295,
-     "mis_gen": 0
-    },
-    {
-     "d": -Infinity,
-     "L": 0.5549569725990295,
-     "mis_gen": 0
-    }
-   ],
    "qfd": [
     {
      "forked": true,
@@ -361,13 +256,13 @@ def _close(a, b):
 
 
 def _trunk():
-    st = C.CoupledState("cpu", THRESHOLDS, vasq_betas=BETAS, args_ws=WS, args_k=2)
+    st = C.CoupledState("cpu", THRESHOLDS)
     slots = torch.tensor([st.slot("a"), st.slot("b")])
     columns = []
     for t in range(3):
-        idx, keep, z, raw, s, g, pi = _step(t)
+        idx, keep, z, raw, s, g = _step(t)
         col = C.trunk_step(st, slots, torch.tensor(VALID[t]), torch.full((2,), t), idx, keep,
-                           z.masked_fill(~keep, float("inf")), raw, 1.0, s, g, z_all=z, pi_full=pi)
+                           z.masked_fill(~keep, float("inf")), raw, 1.0, s, g)
         columns.append(col.tolist())
     return columns, st.dump()
 
@@ -400,8 +295,6 @@ def test_trunk_step_by_hand():
     # draws ids 3, 5, 3
     lse = math.log(1 + math.exp(0.5) + math.e)
     assert math.isclose(a["lpi"], (1 - lse) + (0.5 - lse) + (1 - lse), rel_tol=1e-6)
-    # ARGS (K = 2) picks by pi + w V, never the base token here, so its log-ratio is -inf from step 0 on
-    assert all(x["d"] == float("-inf") and x["mis_gen"] == 0 for x in a["args"])
 
 
 def test_own_step_and_filter_fallback_count():
@@ -419,37 +312,22 @@ def test_own_step_and_filter_fallback_count():
     assert math.isclose(r["lpi"], 1.0 - math.log(1 + math.e + math.e ** 2), rel_tol=1e-6)
 
 
-def test_replay_step_null_setting_and_zero():
-    st = C.CoupledState("cpu", [], n_replay=2)
-    slots = torch.tensor([st.slot("r")])
-    idx = torch.tensor([[1, 2, 3]])
-    keep = torch.ones(1, 3, dtype=torch.bool)
-    raw = torch.tensor([[0.0, 1.0, 3.0]])
-    keys = C.row_keys(torch.tensor([5]), torch.tensor([3]))
-    g = C.gumbel(keys, idx)
-    valid, gen = torch.tensor([True]), torch.tensor([0])
-    col = C.trunk_step(st, slots, valid, gen, idx, keep, raw, raw, 1.0, raw, g)
-    y = int(idx[0, col[0]])
-    law = lambda s: (idx, torch.log_softmax(s, dim=1), torch.tensor([False]), s)
-    without_y = raw.masked_fill(idx == y, float("-inf"))            # a law that gives the base token no mass
-    C.replay_step(st, slots, valid, gen, idx, col, law(raw), [law(raw), law(without_y)], V=8, keys=keys)
-    r = st.dump()["r"]
-    assert r["replay_base_mis_gen"] == -1
-    null, zero = r["replay"]
-    assert null == {"d": 0.0, "L": 0.0, "zeros": 0, "redo_steps": 0, "log_survival": 0.0,
-                    "max_step_log_survival": 0.0, "mis_gen": -1}
-    assert zero["d"] == float("-inf") and zero["zeros"] == 1 and zero["log_survival"] == float("-inf")
-    assert zero["mis_gen"] == 0
+def test_extra_fields_and_record_extra():
+    """A subclass's own fields are views into the same state (snapshotted and cleared with it)."""
+    class Extended(C.CoupledState):
+        def __init__(self, device, thresholds_logit):
+            super().__init__(device, thresholds_logit, extra_fields=[("hits", None, 0.0), ("per_level", 2, -1.0)])
 
+        def record_extra(self, col, r):
+            r["hits"] = int(col["hits"][0])
+            r["per_level"] = col["per_level"]
 
-def test_steering_helpers():
-    assert steering_layer_map({3: "v", 5: None}, n_layers=8) == {2: "v"}
-    with pytest.raises(ValueError):
-        steering_layer_map({0: "v"}, n_layers=8)
-    out = torch.ones(6)
-    positions = torch.tensor([0, 1, 2, 5, 6, 0])
-    req = torch.tensor([0, 0, 0, 1, 1, 0])
-    fill_steering_coef(out, positions, req, start=torch.tensor([2, -1]), factor=torch.tensor([3.0, 7.0]), n=5)
-    assert out.tolist() == [0.0, 0.0, 3.0, 0.0, 0.0, 0.0]
-    x = torch.zeros(3, 2)
-    assert add_steering(x, out, torch.tensor([1.0, -1.0])).tolist() == [[0.0, 0.0], [0.0, 0.0], [3.0, -3.0]]
+    st = Extended("cpu", THRESHOLDS)
+    slots = torch.tensor([st.slot("a")])
+    st.snapshot(slots, torch.tensor([True]))
+    st.hits[slots] = st.hits[slots] + 1.0
+    st.per_level[slots] = torch.tensor([[3.0, 4.0]], dtype=torch.float64)
+    r = st.dump()["a"]
+    assert (r["hits"], r["per_level"], r["prev"]["hits"], r["prev"]["per_level"]) == (1, [3.0, 4.0], 0, [-1.0, -1.0])
+    assert list(r)[:6] == ["lpi", "own_lmu", "n_fallback", "steps", "chk", "redo_steps"] and "qfd" in r
+    assert st.dump() == {}

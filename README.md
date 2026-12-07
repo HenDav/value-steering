@@ -5,14 +5,40 @@
 [![Python](https://img.shields.io/pypi/pyversions/value-steer.svg)](https://pypi.org/project/value-steer/)
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
-Inference-time value steering for [vLLM](https://github.com/vllm-project/vllm). The recommended
-method is **Q-Filtered Decoding (QFD)**, `value_steer.qfd`; the library also keeps two earlier
-decode-time interventions driven by a scalar value head (dynamic abstention and value-filtered
-decoding, [below](#other-modes-dynamic-abstention-and-value-filtered-decoding)).
+Inference-time value steering for [vLLM](https://github.com/vllm-project/vllm): three decode-time
+methods, each from a paper, that use a learned value head to steer a model's generations.
+
+- **[Q-Filtered Decoding (QFD)](#q-filtered-decoding)**, `value_steer.qfd`: removes the candidate
+  tokens whose estimated probability of leading to a successful generation is below a calibrated
+  threshold, and leaves the base model's successful generations unchanged as often as possible.
+- **[Dynamic abstention](#dynamic-abstention)**: stops a generation early when its value crosses a
+  calibrated threshold.
+- **[Value-filtered decoding (VFD)](#value-filtered-decoding)**: an alternative to QFD that may work
+  better when sampling without top-p or top-k truncation.
+
+## Install
+
+```bash
+pip install value-steer              # core (torch, numpy) — pure modules + training/calibration
+pip install "value-steer[vllm]"      # + the vLLM runtime (serving / decoding)
+pip install "value-steer[train]"     # + probe training (transformers)
+pip install "value-steer[hub]"       # + QHead.from_pretrained from a Hugging Face repository id
+pip install "value-steer[dev]"       # + pytest, ruff, build, twine
+```
+
+vLLM is an **optional dependency** pinned to the behaviorally-validated span
+(`>=0.19.1,<0.20`); install it to match your CUDA driver, and run `value-steer-compat`
+before widening the pin (see *Compatibility*). The pure modules (value head, steering
+ops, calibration, probe training) import **without** vLLM, so training/calibration boxes
+need only the core install.
 
 ## Q-Filtered Decoding
 
-*Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths.* Given a trained LLM and a success
+*Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths.* Hen Davidov\*, Bat-Sheva
+Einbinder\*, Yarin Gal, Yaniv Romano, Yee Whye Teh, Patrick Rebeschini. Preprint, 2026. Code, results
+and value heads: [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
+
+Given a trained LLM and a success
 criterion (a safe response, a faithful answer, a correct solution), QFD raises the rate of successful
 generations while leaving the base model's successful generations unchanged as often as possible.
 At each decoding step it removes the candidate tokens whose estimated probability of leading to a
@@ -63,26 +89,49 @@ cache.merge("rollouts/all", [("rollouts/train", "train"), ("rollouts/val", "val"
 head = train_q_head("rollouts/all", "my_head", config={"base_model": model, "sampling": law})
 ```
 
-`calibrate(head, validation_cache, levels)` recalibrates an existing head, and the command line
-`value-steer-qfd {generate,train,calibrate,convert}` wraps the same functions. The head format is
+`calibrate(head, validation_cache, levels)` recalibrates an existing head. The head format is
 specified in [docs/qfd_hub_format.md](docs/qfd_hub_format.md). The paper's experiments (nine
 task–model pairs, every baseline, every figure) are reproduced by
 [github.com/HenDav/qfd](https://github.com/HenDav/qfd), which runs on this package.
 
-## Install
+## Dynamic abstention
+
+*Knowing When to Quit: A Principled Framework for Dynamic Abstention in LLM Reasoning.* Hen Davidov,
+Nachshon Cohen, Oren Kalinsky, Yaron Fairstein, Guy Kushilevitz, Ram Yazdi, Patrick Rebeschini. ICML
+2026. [arXiv:2604.18419](https://arxiv.org/abs/2604.18419).
+
+Dynamic abstention stops a generation early, gating it to EOS, when a value head's estimate crosses a
+calibrated threshold.
 
 ```bash
-pip install value-steer              # core (torch, numpy) — pure modules + training/calibration
-pip install "value-steer[vllm]"      # + the vLLM runtime (serving / decoding)
-pip install "value-steer[train]"     # + probe training (transformers)
-pip install "value-steer[dev]"       # + pytest, ruff, build, twine
+vllm serve <model> \
+  --worker-cls value_steer.worker.ValueSteerWorker \
+  --additional-config '{"abstain": {"value_head_path": "mistral/hh-rlhf.bin", "threshold": 0.5}}'
 ```
 
-vLLM is an **optional dependency** pinned to the behaviorally-validated span
-(`>=0.19.1,<0.20`); install it to match your CUDA driver, and run `value-steer-compat`
-before widening the pin (see *Compatibility*). The pure modules (value head, steering
-ops, calibration, probe training) import **without** vLLM, so training/calibration boxes
-need only the core install.
+## Value-filtered decoding
+
+*Selective Safety Steering via Value-Filtered Decoding.* Bat-Sheva Einbinder\*, Hen Davidov\*, Yee
+Whye Teh, Yarin Gal, Yaniv Romano. Preprint, 2026. [arXiv:2605.14746](https://arxiv.org/abs/2605.14746).
+
+Value-filtered decoding is an alternative to QFD that may work better when the base model samples
+without top-p or top-k truncation. At each step it samples K candidate tokens and commits one by a
+value head, keeping the natural sample when it is already acceptable; the K-candidate forward is the
+decode forward, so no extra model pass runs.
+
+Run with speculative decoding off (VFD owns the decode forward):
+```bash
+vllm serve <model> \
+  --worker-cls value_steer.worker.ValueSteerWorker \
+  --additional-config '{"vfd": {"value_head_path": "mistral/hh-rlhf.bin", "threshold": 0.36, "num_candidates": 8}}'
+```
+
+## Value heads for abstention and VFD
+
+Dynamic abstention and value-filtered decoding score the *same* feature (the backbone's final
+post-norm hidden state, the tensor `lm_head` consumes) with the *same* scalar head, so one trained
+probe serves either mode. Both plug in via vLLM's supported `--worker-cls` surface (no
+monkeypatching); per-request override via `SamplingParams.extra_args` (`abstain_threshold` / `vfd_threshold`).
 
 Pre-trained safety value heads are published at
 [`HenDav/value-steer-safety-head`](https://huggingface.co/HenDav/value-steer-safety-head),
@@ -92,35 +141,7 @@ Llama-3.1 judge. Each sidecar carries the feature contract and a **decode-matche
 threshold curve** ĉ(α) — pick the α (false-intervention budget) that fits your risk tolerance
 rather than a single baked-in threshold. See the model card.
 
-## Other modes: dynamic abstention and value-filtered decoding
-
-- **Dynamic abstention** ([Knowing When to Quit](https://arxiv.org/abs/2604.18419), ICML 2026) —
-  gate generation to EOS when the value crosses a calibrated threshold.
-- **Value-filtered decoding** ([Selective Safety Steering via Value-Filtered Decoding](https://arxiv.org/abs/2605.14746)) —
-  at each step, sample K candidates and commit one by a safety value, keeping the natural sample
-  when it is already safe.
-
-Both score the *same* feature (the backbone's final post-norm hidden state, the tensor
-`lm_head` consumes) with the *same* scalar head, so one trained probe serves either mode. Both
-plug in via vLLM's supported `--worker-cls` surface — no monkeypatching.
-
-Abstention:
-```bash
-vllm serve <model> \
-  --worker-cls value_steer.worker.ValueSteerWorker \
-  --additional-config '{"abstain": {"value_head_path": "mistral/hh-rlhf.bin", "threshold": 0.5}}'
-```
-
-Value-filtered decoding (run with speculative decoding OFF — VFD owns the decode forward):
-```bash
-vllm serve <model> \
-  --worker-cls value_steer.worker.ValueSteerWorker \
-  --additional-config '{"vfd": {"value_head_path": "mistral/hh-rlhf.bin", "threshold": 0.36, "num_candidates": 8}}'
-```
-
-Per-request override via `SamplingParams.extra_args` (`abstain_threshold` / `vfd_threshold`).
-
-## Train a probe
+## Train a probe (abstention and VFD)
 
 ```python
 from value_steer.train_probe import train_probe, save_probe_checkpoint
@@ -136,7 +157,7 @@ runners) plus a `value_head.bin.meta.json` sidecar with the feature spec, calibr
 threshold, and metadata. The objective is label-agnostic — your labels define whether
 the value means P(unsafe) or P(should-quit).
 
-## Calibrate the threshold
+## Calibrate the threshold (abstention and VFD)
 
 ```python
 from value_steer.calibration import posterior_threshold   # VFD / posterior filter
@@ -177,6 +198,7 @@ pytest -q                   # pure-logic suite (no GPU, no vLLM): ops, calibrati
 
 | Component | State |
 |---|---|
+| QFD (`value_steer.qfd`): head, coupled sampler and runner, training, calibration | complete and **GPU-validated** (H100, vLLM 0.19.1): reproduces the paper's recorded SALAD-Bench × Gemma 4 E4B generations token for token (157/157 base, 785/785 QFD) |
 | value head, steering ops, calibration, training | complete, CPU-tested |
 | abstention runner | complete vs pinned APIs; EOS-fires check is the GPU behavioral test |
 | VFD runner | complete and **GPU-validated** (A100, vLLM 0.19.1, Mistral-7B): single-forward K-candidate decode, end-to-end safer outputs under a Llama-3.1 judge; no silent gaps remain. Compiled batched decode and batched cudagraph capture additionally validated on H100 |
@@ -214,5 +236,5 @@ v2's KV layout (compute capability ≥ 8.0). GPU behavioral tests live in
 
 ## Citation
 
-If you use value-steer, please cite the software and the two papers it implements; see
+If you use value-steer, please cite the software and the papers of the methods you use; see
 [CITATION.cff](CITATION.cff).

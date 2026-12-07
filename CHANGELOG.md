@@ -14,8 +14,7 @@ All notable changes to this project are documented here. The format is based on
   removes the candidates whose estimated success probability is below a calibrated threshold and samples
   from the base law renormalised over the rest.
   - `QHead.from_pretrained` / `save_pretrained` in a Hugging Face layout (`model.safetensors` +
-    `config.json`, specified in `docs/qfd_hub_format.md`); the original `head.bin` + `.meta.json` files
-    load too, and `hub.convert_legacy` converts them bit for bit.
+    `config.json`, specified in `docs/qfd_hub_format.md`).
   - `make_engine(model, head, levels=..., law=...)`: a vLLM 0.19.1 engine with QFD's coupled sampler
     (counter-based Gumbel noise per (seed, position, token), so QFD's generation equals the base
     generation of the same seed up to its first filtered token); `generate(engine, prompts, level=...,
@@ -24,9 +23,9 @@ All notable changes to this project are documented here. The format is based on
   - Training: `capture_engine` + `collect_features` (vLLM rollouts with hidden-state capture into a
     feature cache), `train_q_head`, and `calibrate(head, validation_cache, levels)` (conformal
     thresholds).
-  - The same runner computes the paper's baselines and retention statistics in the base model's pass:
-    VAS-Q and ARGS on QFD's estimator, LoRA / activation-addition replays, and in-batch retention.
-  - Console entry point `value-steer-qfd {generate,train,calibrate,convert}`.
+  - `QFDModelRunner` / `QFDWorker` are open to subclassing (the head loader, extra per-request fields of
+    the coupled state, extra modes and per-step statistics); the paper's baselines are such a subclass in
+    [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
   - CPU tests: `tests/test_qfd_sampler.py`, `tests/test_qfd_head.py`.
 - Dependency: `safetensors`.
 

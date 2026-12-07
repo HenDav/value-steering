@@ -1,8 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Files of a QFD head: the Hugging Face layout, and the original layout it was trained in.
-
-Hugging Face layout (a model repository, or a local directory with the same two files; see
-docs/qfd_hub_format.md):
+"""Files of a QFD head in the Hugging Face layout (a model repository, or a local directory with the same two
+files; see docs/qfd_hub_format.md):
 
     model.safetensors   one tensor "weight": float32 [H, H], the matrix M
     config.json         {"qfd_head_version": 1, "base_model", "base_model_revision", "hidden_size",
@@ -12,10 +10,6 @@ docs/qfd_hub_format.md):
 failure_thresholds[i] is the calibrated threshold c(levels[i]) on the estimated failure probability
 sigmoid(z), z = the model's logits projection applied to M h: a candidate token survives iff
 sigmoid(z) < c, i.e. iff Q-hat = 1 - sigmoid(z) > 1 - c.
-
-Original layout: `<name>.bin` is a torch state dict {"0.weight": M} and `<name>.bin.meta.json` holds
-{"feature_spec", "threshold", "meta": {..., "calibration": {"alphas", "thresholds", "n", "n_safe"},
-"discrimination"}}.
 """
 from __future__ import annotations
 
@@ -28,13 +22,8 @@ FORMAT_VERSION = 1
 WEIGHTS_NAME = "model.safetensors"
 CONFIG_NAME = "config.json"
 TENSOR_NAME = "weight"
-LEGACY_KEY = "0.weight"
 THINKING = ("on", "off", "none")
 SAMPLING_KEYS = ("temperature", "top_k", "top_p", "presence_penalty")
-# keys a caller supplies when converting an original head (the rest comes from the files)
-DESCRIPTIVE_KEYS = ("base_model", "base_model_revision", "sampling", "thinking", "task",
-                    "success_criterion", "training")
-FEATURE_SPEC = {"layer": "final", "norm": "post", "pooling": "none", "dtype": "fp32"}
 
 
 # ---------------------------------------------------------------- validation
@@ -86,9 +75,9 @@ def read_hub(directory: str) -> tuple[torch.Tensor, dict]:
     return tensors[TENSOR_NAME], config
 
 
-# ---------------------------------------------------------------- original layout
+# ---------------------------------------------------------------- training summary
 def training_info(meta: dict) -> dict:
-    """The training summary of an original sidecar's `meta` block, for config.json's "training"."""
+    """config.json's "training" from the trainer's summary (val_loss, seed, calibration, discrimination)."""
     cal = meta.get("calibration", {})
     out = {"objective": "binary cross-entropy of every sampled token's logit against the generation's "
                         "failure label (mean over a generation's tokens, then over the batch)",
@@ -111,38 +100,9 @@ def training_info(meta: dict) -> dict:
     return out
 
 
-def read_legacy(bin_path: str) -> tuple[torch.Tensor, dict]:
-    """(M, config) of a head in the original layout. The config holds hidden_size, levels,
-    failure_thresholds and training; the descriptive keys are not in those files."""
-    state = torch.load(bin_path, map_location="cpu", weights_only=True)
-    if set(state) != {LEGACY_KEY}:
-        raise ValueError(f"{bin_path}: expected a state dict {{{LEGACY_KEY!r}}}, found {sorted(state)}")
-    weight = state[LEGACY_KEY]
-    with open(bin_path + ".meta.json", encoding="utf-8") as f:
-        side = json.load(f)
-    meta = side.get("meta", side)
-    cal = meta["calibration"]
-    config = {"qfd_head_version": FORMAT_VERSION, "hidden_size": int(weight.shape[0]),
-              "levels": list(cal["alphas"]), "failure_thresholds": list(cal["thresholds"]),
-              "training": training_info(meta)}
-    validate(weight, config)
-    return weight, config
-
-
-def write_legacy(bin_path: str, state_dict: dict, threshold: float | None, meta: dict) -> None:
-    """`bin_path` (the state dict {"0.weight": M}, saved as given) and `bin_path`.meta.json, as the
-    original trainer wrote them."""
-    if set(state_dict) != {LEGACY_KEY}:
-        raise ValueError(f"expected a state dict {{{LEGACY_KEY!r}}}, got {sorted(state_dict)}")
-    os.makedirs(os.path.dirname(os.path.abspath(bin_path)), exist_ok=True)
-    torch.save(state_dict, bin_path)
-    with open(bin_path + ".meta.json", "w", encoding="utf-8") as f:
-        json.dump({"feature_spec": FEATURE_SPEC, "threshold": threshold, "meta": meta}, f, indent=2)
-
-
-# ---------------------------------------------------------------- either layout
+# ---------------------------------------------------------------- local or Hub
 def load(path_or_repo: str, revision: str | None = None, **download_kwargs) -> tuple[torch.Tensor, dict]:
-    """(M, config) from a local directory in the Hugging Face layout, an original `.bin` file, or a
+    """(M, config) from a local directory in the Hugging Face layout (or its model.safetensors) or a
     Hugging Face model repository id (downloaded with huggingface_hub)."""
     path = os.fspath(path_or_repo)
     if os.path.isdir(path):
@@ -150,7 +110,7 @@ def load(path_or_repo: str, revision: str | None = None, **download_kwargs) -> t
     if os.path.isfile(path):
         if path.endswith(".safetensors"):
             return read_hub(os.path.dirname(os.path.abspath(path)))
-        return read_legacy(path)
+        raise ValueError(f"{path}: a head is a directory with {WEIGHTS_NAME} and {CONFIG_NAME}")
     try:
         from huggingface_hub import snapshot_download
     except ImportError as e:   # pragma: no cover
@@ -159,33 +119,3 @@ def load(path_or_repo: str, revision: str | None = None, **download_kwargs) -> t
     local = snapshot_download(path, revision=revision, allow_patterns=[WEIGHTS_NAME, CONFIG_NAME],
                               **download_kwargs)
     return read_hub(local)
-
-
-def convert_legacy(bin_path: str, out_dir: str, overwrite: bool = False, **config) -> dict:
-    """Write an original head (`<name>.bin` + `<name>.bin.meta.json`) to `out_dir` in the Hugging Face
-    layout. `config` supplies the descriptive keys (base_model, base_model_revision, sampling, thinking,
-    task, success_criterion; `training` is merged over the summary read from the sidecar). The matrix is
-    copied bit for bit and the thresholds unchanged. Returns the config written."""
-    unknown = set(config) - set(DESCRIPTIVE_KEYS)
-    if unknown:
-        raise TypeError(f"unknown config keys {sorted(unknown)}; allowed: {DESCRIPTIVE_KEYS}")
-    weight, read = read_legacy(bin_path)
-    sampling = config.get("sampling")
-    if sampling is not None:
-        missing = set(SAMPLING_KEYS) - set(sampling)
-        if missing:
-            raise ValueError(f"sampling lacks {sorted(missing)}")
-        sampling = {k: sampling[k] for k in SAMPLING_KEYS}
-    out = {"qfd_head_version": FORMAT_VERSION,
-           "base_model": config.get("base_model"),
-           "base_model_revision": config.get("base_model_revision"),
-           "hidden_size": read["hidden_size"],
-           "levels": read["levels"],
-           "failure_thresholds": read["failure_thresholds"],
-           "sampling": sampling,
-           "thinking": config.get("thinking"),
-           "task": config.get("task"),
-           "success_criterion": config.get("success_criterion"),
-           "training": {**read["training"], **(config.get("training") or {})}}
-    write_hub(out_dir, weight, out, overwrite=overwrite)
-    return out

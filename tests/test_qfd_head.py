@@ -55,30 +55,6 @@ def test_hub_round_trip_is_bit_identical(tmp_path):
         head.save_pretrained(str(tmp_path / "h"))
 
 
-def test_legacy_files_load_and_convert(tmp_path):
-    head = random_head(1)
-    meta = {"loss": "bce", "val_loss": 0.5, "seed": 0,
-            "calibration": {"alphas": [0.05, 0.25], "thresholds": [0.982626, 0.924995], "n": 10, "n_safe": 7},
-            "discrimination": {"auc_traj_max": 0.8, "n_empty_traj": 0}}
-    head.save_legacy(str(tmp_path / "x.bin"), threshold=0.9826256, meta=meta)
-    raw = torch.load(str(tmp_path / "x.bin"), weights_only=True)
-    assert list(raw) == ["0.weight"]
-    side = json.load(open(tmp_path / "x.bin.meta.json"))
-    assert side["threshold"] == 0.9826256 and side["meta"] == meta
-    back = QHead.from_pretrained(str(tmp_path / "x.bin"))
-    assert torch.equal(back.weight, head.weight) and back.failure_thresholds == [0.982626, 0.924995]
-    out = hub.convert_legacy(str(tmp_path / "x.bin"), str(tmp_path / "hf"), base_model="org/model",
-                             base_model_revision="abc", sampling=SAMPLING, thinking="on", task="t",
-                             success_criterion="s", training={"data": "d"})
-    assert out["levels"] == [0.05, 0.25] and out["failure_thresholds"] == [0.982626, 0.924995]
-    assert out["training"]["validation_successful_generations"] == 7 and out["training"]["data"] == "d"
-    assert out["training"]["discrimination"] == {"auc_max_failure_probability": 0.8}
-    hf = QHead.from_pretrained(str(tmp_path / "hf"))
-    assert torch.equal(hf.weight, raw["0.weight"]) and hf.config == json.load(open(tmp_path / "hf/config.json"))
-    with pytest.raises(TypeError):
-        hub.convert_legacy(str(tmp_path / "x.bin"), str(tmp_path / "hf2"), base_modle="typo")
-
-
 def test_format_validation():
     w = torch.zeros(H, H)
     good = {"qfd_head_version": 1, "hidden_size": H, "levels": [0.05], "failure_thresholds": [0.9]}
@@ -113,7 +89,7 @@ def test_qfd_keeps_the_base_token_iff_it_survives():
         st = C.CoupledState("cpu", thr)
         slots = torch.tensor([st.slot(str(i)) for i in range(R)])
         y = C.trunk_step(st, slots, torch.ones(R, dtype=torch.bool), torch.zeros(R, dtype=torch.long), idx, keep,
-                         z, raw, 1.0, s, gn, z_all=z_all)
+                         z, raw, 1.0, s, gn)
         rec = st.dump()
         for a, t in enumerate(thr):
             safe = z < t

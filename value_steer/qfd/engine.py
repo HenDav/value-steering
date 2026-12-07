@@ -81,9 +81,8 @@ def make_engine(model: str, head, levels=None, law: dict | None = None, *, deter
     deterministic: Inductor's deterministic mode and combo kernels without the timed benchmark (the
     settings under which separate processes give identical tokens). cache_dir: an empty directory for
     the Triton / Inductor tuning caches of this engine.
-    sampler_options: further keys of the runner's configuration (value_steer.qfd.runner), for example
-    activation-addition hooks or the VAS-Q / ARGS statistics of the paper's recordings.
-    engine_kwargs: passed to vllm.LLM (max_model_len, gpu_memory_utilization, dtype, enable_lora, ...).
+    sampler_options: further keys of the runner's configuration (value_steer.qfd.runner).
+    engine_kwargs: passed to vllm.LLM (max_model_len, gpu_memory_utilization, dtype, worker_cls, ...).
     The returned engine carries its QFD settings in `llm.qfd`.
     """
     from . import patches
@@ -103,7 +102,7 @@ def make_engine(model: str, head, levels=None, law: dict | None = None, *, deter
     if missing:
         raise ValueError(f"the sampling law lacks {sorted(missing)} (the head's config has no 'sampling')")
     presence = float(law.get("presence_penalty", 0.0) or 0.0)
-    sampler = {"head": head_path, "penalties": bool(presence), "mode": "trunk",
+    sampler = {"head": head_path, "penalties": bool(presence),
                "law": {k: law[k] for k in ("temperature", "top_k", "top_p")}, "thresholds": thresholds}
     sampler.update(sampler_options or {})
 
@@ -128,8 +127,6 @@ def make_engine(model: str, head, levels=None, law: dict | None = None, *, deter
             combo_kernels=True, benchmark_combo_kernel=False, deterministic=True)
     import triton  # noqa: F401  (after the cache settings, so they apply)
     import vllm
-    if kw.get("enable_lora"):
-        patches.lora_support()
     llm = vllm.LLM(**kw, additional_config={"qfd": sampler})
     core = llm.llm_engine.engine_core.engine_core
     worker = core.model_executor.driver_worker
@@ -179,13 +176,11 @@ def generate(llm, prompts, level=0.45, seed=0, *, max_tokens: int = 1024,
              else [int(s) for s in seed])
     if len(seeds) != n:
         raise ValueError("one seed per prompt")
-    # requests at factor 0 when the engine carries activation-addition hooks (they then add exactly 0)
-    extra = {"qfd_steer_start": 0, "qfd_steer_factor": 0.0} if q.sampler.get("steering") else {}
 
     def params(s, cap, more=None):
         return SamplingParams(temperature=q.law["temperature"], top_k=-1, top_p=1.0, max_tokens=cap,
                               presence_penalty=q.presence_penalty,
-                              extra_args={"qfd_seed": s, **extra, **(more or {})})
+                              extra_args={"qfd_seed": s, **(more or {})})
 
     runner = q.runner
     runner.set_mode("trunk")

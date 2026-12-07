@@ -26,8 +26,7 @@ from .calibration import calibrate
 from .engine import QFDOutput, generate, make_engine
 from .features import capture_engine, collect_features
 from .head import QHead
-from .hub import convert_legacy
 from .train import train_q_head
 
 __all__ = ["QHead", "make_engine", "generate", "QFDOutput", "capture_engine", "collect_features",
-           "train_q_head", "calibrate", "convert_legacy"]
+           "train_q_head", "calibrate"]
