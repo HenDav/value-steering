@@ -14,6 +14,7 @@ import torch.nn.functional as F
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from train_td_lambda import expected_state_value, expected_state_value_topk  # noqa: E402
+
 from value_steer.train_probe import VocabFeatureCollator  # noqa: E402
 
 
@@ -87,7 +88,9 @@ def test_collator_returns_six_items_and_pads_pi():
 
 def test_missing_table_is_an_error_not_a_fallback():
     """A requested table that is absent must fail loudly -- no silent recompute."""
-    import tempfile, json as _json
+    import json as _json
+    import tempfile
+
     from value_steer.train_probe import FeatureCacheDataset
     with tempfile.TemporaryDirectory() as d:
         with open(os.path.join(d, "meta.json"), "w") as f:

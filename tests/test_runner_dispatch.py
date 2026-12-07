@@ -11,8 +11,6 @@ Pure source inspection: no vLLM import, runs in the CPU suite.
 import pathlib
 import re
 
-import pytest
-
 PKG = pathlib.Path(__file__).resolve().parent.parent / "value_steer"
 WORKER = (PKG / "worker.py").read_text()
 

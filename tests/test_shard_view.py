@@ -4,7 +4,9 @@ Under data-parallel training each rank trains on _Shard(ds, rank, world). If the
 examples are double-counted in the averaged gradient; if they miss any, part of the training set
 is silently never seen. Either failure is invisible in the loss curve, so it is pinned here.
 """
-import sys, os
+import os
+import sys
+
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))

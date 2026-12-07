@@ -1,5 +1,6 @@
 """score_allowed (gathered LM-head rows) must equal the full projection prefiltered to the same allowed set."""
 import torch
+
 from value_steer.steering_ops import apply_prefilter, score_allowed
 
 

@@ -14,7 +14,6 @@ times silently producing arms that looked fine and measured the wrong thing:
 Neither was caught by a test because the rule lived inline in `do_gen`. It is a pure function now,
 and these pin it -- including both traps by name, so a rename cannot quietly resurrect them.
 """
-import importlib.util
 import os
 
 import pytest

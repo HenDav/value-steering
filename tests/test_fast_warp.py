@@ -1,9 +1,13 @@
 """fast_warp_support vs vLLM's apply_top_k_top_p_pytorch (the runner's pinned warp): exact support equality on synthetic rows that
 stress ties (bf16 logits), peaked and flat rows, both warp shapes the paper uses (top-k + top-p; top-p only) and ARGS (top-k only).
 Run on a GPU: python tests/test_fast_warp.py"""
+import pytest
 import torch
-from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch as ref_warp
+
 from value_steer.steering_ops import fast_warp_support
+
+ref_warp = pytest.importorskip("vllm.v1.sample.ops.topk_topp_sampler").apply_top_k_top_p_pytorch
+
 
 def rows(R, V, kind, g):
     x = torch.randn(R, V, generator=g, device="cuda")

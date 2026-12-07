@@ -4,7 +4,9 @@ The arity matters: it previously returned three and the caller unpacked three. A
 shortening monitor without updating the caller is a runtime break that no unit test would have
 caught, because the function only runs under --want-diag.
 """
-import sys, os
+import os
+import sys
+
 import pytest
 import torch
 

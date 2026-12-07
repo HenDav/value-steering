@@ -8,7 +8,6 @@ properties that make the objects what they claim to be, not just their shapes.
 """
 import importlib.util
 import os
-import sys
 
 import pytest
 import torch
@@ -20,7 +19,6 @@ fsd = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(fsd)
 
 from value_steer.value_probe import VocabValueHead  # noqa: E402
-
 
 # --- L1 logistic ---------------------------------------------------------------------------- #
 

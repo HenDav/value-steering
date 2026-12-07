@@ -1,6 +1,11 @@
-import torch, time
+import time
+
+import torch
 from vllm.v1.sample.ops.topk_topp_sampler import apply_top_k_top_p_pytorch as ref
+
 from value_steer.steering_ops import fast_warp_support
+
+
 def t(fn, n=30):
     for _ in range(3): fn()
     torch.cuda.synchronize(); s = time.perf_counter()

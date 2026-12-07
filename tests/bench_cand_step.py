@@ -1,9 +1,13 @@
 """fast_head.cand_step eager vs torch.compile (dynamic batch, emulate_precision_casts): per-call GPU / CPU-launch time at the paper
 shapes, and bitwise equality of the sampler logits over several batch sizes and seeds"""
-import time, torch
+import time
+
+import torch
 import torch._inductor.config as ic
+
 ic.emulate_precision_casts = True
 from value_steer.fast_head import cand_step
+
 comp = torch.compile(cand_step, dynamic=True)
 def make(R, V, H, g, peaked):
     x = torch.randn(R, V, device="cuda", generator=g) * (2 if peaked else 3)

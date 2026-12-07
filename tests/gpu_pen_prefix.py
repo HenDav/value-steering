@@ -11,8 +11,9 @@ import torch
 
 
 def main():
-    from value_steer.vocab_vfd_model_runner import VocabVFDModelRunner as RunnerCls
     from vllm.v1.sample.ops.penalties import apply_all_penalties
+
+    from value_steer.vocab_vfd_model_runner import VocabVFDModelRunner as RunnerCls
     dev = "cuda" if torch.cuda.is_available() else "cpu"
     g = torch.Generator().manual_seed(0)
     V = 64

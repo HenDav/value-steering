@@ -209,7 +209,6 @@ def _reweight_stats(st, slots, valid, idx, keep, zc_all, raw, T, logpi, y_col, p
     exactly as the runner's cd / args modes build it (CD: raw + (T V / beta) in the logits' dtype, then / T; ARGS: top-K of the
     untruncated pi_T, argmax pi_T + w V, ties smallest id). V = sigmoid(-z) at the candidates (z unmasked)."""
     V = torch.sigmoid(-zc_all)
-    neg = torch.full_like(logpi, float("-inf"))
     lpy = logpi.gather(1, y_col[:, None])                                              # [R,1]
     if st.B:
         tilt = (V.unsqueeze(2) / st.cd_beta.view(1, 1, -1) * T).to(raw.dtype)            # [R,M,B]

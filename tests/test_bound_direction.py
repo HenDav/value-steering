@@ -5,11 +5,15 @@ A width bound is only a certificate if it errs UPWARD. Two of the three approxim
 one does not, and the one that does not is the one whose direction is counter-intuitive -- so it is
 pinned here rather than reasoned about at the call site.
 """
-import sys, os, torch, pytest
+import os
+import sys
+
+import pytest
+import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from certify_geometry import nystrom_solve                                    # noqa: E402
+from certify_geometry import nystrom_solve  # noqa: E402
 
 D_, N_, LAM = 160, 400, 1e-3
 
@@ -55,7 +59,6 @@ def _nystrom_ratio(r):
     X, w, G, Q, u2 = _problem()
     torch.manual_seed(7)
     Sm = torch.randn(D_, r) / r ** 0.5
-    C = (G @ Sm).T.reshape(r, D_, 1)                       # C_k as a D_ x 1 "block"
     # nystrom_solve wants C [r,H,H] with W_{kl} = a_k^T C_l b_k; emulate with H=D_ via rank-1 s_k
     Cb = torch.zeros(r, D_, 1)
     Cb[:, :, 0] = (G @ Sm).T

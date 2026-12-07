@@ -1121,6 +1121,7 @@ def test_aac_centering_and_normalisation_on_live_logits():
     invisible from the generated text.
     """
     import torch
+
     from value_steer.advantage import centered_advantage, tilt_weights
 
     llm = _aac_llm(lam=1.0, top_p=0.9)
@@ -1167,6 +1168,7 @@ def test_aac_truncation_consistency_has_teeth():
     put the deviation it was hunting for below its own tolerance.)
     """
     import torch
+
     from value_steer.advantage import centered_advantage
 
     llm = _aac_llm(lam=1.0, top_p=0.9)

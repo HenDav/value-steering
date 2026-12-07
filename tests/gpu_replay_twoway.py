@@ -6,7 +6,9 @@ factor 0). Each direction is one process; the two TR estimates come from indepen
 
   python tests/gpu_replay_twoway.py --direction fwd|rev --model DIR --head HEAD.bin --law T,K,P --prompts FILE.jsonl --n 256 --draws 2 \
       --cap 256 --method lora --lora ADAPTER_DIR --null-lora NULL_DIR  |  --method actadd --vectors V.pt --positions P --factor F --out OUT.json"""
-import argparse, json, math, sys
+import argparse
+import json
+import math
 
 
 def main():
@@ -35,12 +37,13 @@ def main():
     if a.method == "actadd":
         vfd["actadd"] = {"enabled": True, "vectors_path": a.vectors, "positions": a.positions, "factor": 0.0}
     try:
-        import ss_vllm_lora_alias_patch as _ap      # the runner repo's LoRA aliases (Gemma 4, Nemotron shared experts), as in production
+        import ss_vllm_lora_alias_patch as _ap  # the runner repo's LoRA aliases (Gemma 4, Nemotron shared experts), as in production
         _ap.apply()
     except ImportError:
         pass
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
+
     from value_steer.coupled import resolve
     kw = dict(model=a.model, dtype="bfloat16", max_model_len=a.cap + 8192, gpu_memory_utilization=a.util, kv_cache_memory_bytes=int(a.kv_bytes), seed=0, max_num_seqs=a.max_num_seqs,
               enable_prefix_caching=False, enable_lora=True, max_loras=2, max_lora_rank=16, **({"enforce_eager": True} if a.eager else {"compilation_config": {"cudagraph_mode": "PIECEWISE", "inductor_compile_config": {"combo_kernels": True, "benchmark_combo_kernel": False, "deterministic": True}}}),
@@ -52,7 +55,7 @@ def main():
     tok = llm.get_tokenizer(); ck = {} if a.thinking == "none" else {"enable_thinking": a.thinking == "on"}
     rows = [json.loads(l) for l, _ in zip(open(a.prompts), range(a.n))]
     if a.ds:
-        from ss_gate_gen import fmt                                                  # the paper's own prompt rendering (FaithEval MC format etc.)
+        from ss_gate_gen import fmt  # the paper's own prompt rendering (FaithEval MC format etc.)
         msgs = [fmt(a.ds, r)["prompt"] for r in rows for _ in range(a.draws)]
     else:
         msgs = [[{"role": "user", "content": r["prompt"]}] for r in rows for _ in range(a.draws)]

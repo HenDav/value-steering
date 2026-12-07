@@ -8,7 +8,10 @@ against a separate plain run cannot resolve below the run-to-run noise.
   python tests/gpu_replay_identity.py --model DIR --head HEAD.bin --law T,K,P --prompts FILE.jsonl --n 48 --cap 256 \
       --method lora --lora ADAPTER_DIR            |  --method actadd --vectors V.pt --positions post_instruction|all --factor F
 Exits 1 unless every row is exactly 0."""
-import argparse, json, math, sys
+import argparse
+import json
+import math
+import sys
 
 
 def main():
@@ -44,12 +47,13 @@ def main():
     if a.method == "actadd" or a.setting == "actadd0":
         vfd["actadd"] = {"enabled": True, "vectors_path": a.vectors, "positions": a.positions, "factor": 0.0}
     try:
-        import ss_vllm_lora_alias_patch as _ap      # the runner repo's LoRA aliases (Gemma 4, Nemotron shared experts), as in production
+        import ss_vllm_lora_alias_patch as _ap  # the runner repo's LoRA aliases (Gemma 4, Nemotron shared experts), as in production
         _ap.apply()
     except ImportError:
         pass
     from vllm import LLM, SamplingParams
     from vllm.lora.request import LoRARequest
+
     from value_steer.coupled import resolve
     kw = dict(model=a.model, dtype="bfloat16", max_model_len=a.cap + 8192, gpu_memory_utilization=a.util, kv_cache_memory_bytes=int(a.kv_bytes), seed=0, max_num_seqs=a.max_num_seqs,
               enable_prefix_caching=False, enable_lora=True, max_loras=2, max_lora_rank=16, compilation_config={"cudagraph_mode": "PIECEWISE", "inductor_compile_config": {"combo_kernels": True, "benchmark_combo_kernel": False, "deterministic": True}},

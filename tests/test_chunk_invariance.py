@@ -5,9 +5,11 @@ under no_grad and each chunk is an independent slice, so every chunk size must p
 same tensor. The default was raised 16 -> 128 for a measured 5.7x speedup (90 -> ~520
 TFLOP/s on H100); this test is what makes that safe to do.
 """
-import sys, os
-import torch
+import os
+import sys
+
 import pytest
+import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 from train_td_lambda import expected_state_value  # noqa: E402

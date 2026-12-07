@@ -11,7 +11,6 @@ hard-code one model's convention into the test suite. The Mistral-v0.3 rendering
 (`[INST] {system}\n\n{user}[/INST]`) was verified against that model's own jinja template when this
 was written; see STATE.md.
 """
-import importlib.util
 import os
 
 import pytest

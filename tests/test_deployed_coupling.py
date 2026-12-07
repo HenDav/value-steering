@@ -42,7 +42,13 @@ def test_deployed_p_is_never_fed_into_the_mask():
         ok = (ln.startswith("deployed_p = None")
               or ln.startswith("deployed_p = torch.softmax")
               or ln.startswith("if deployed_p is not None")
-              or "self._dep_mass_sum +=" in ln)
+              or "self._dep_mass_sum +=" in ln
+              # the per-row TV and likelihood-ratio statistics recorded for the rollout log
+              or ln.startswith(("self._pending_tv = ", "self._pending_tv_mode = ", "self._pending_lr = "))
+              # CD / ARGS receive it for their TV statistic (self._mode_tv_sum) only
+              or ln.startswith(("self._apply_cd(", "self._apply_args(", "def _apply_cd(", "def _apply_args(",
+                                "if self.rollout_log and deployed_p is not None"))
+              or "self._mode_tv_sum +=" in ln)
         assert ok, f"deployed_p used outside the statistic path: {ln}"
     # and it must not appear in any assignment to z or to logits
     for ln in SRC.splitlines():

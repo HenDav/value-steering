@@ -37,20 +37,30 @@ from __future__ import annotations
 
 import collections
 import math
-
 import os
 
 import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
-from .steering_ops import (actadd_layer_map, apply_actadd, fill_actadd_coef, validate_actadd_cfg)
-from .steering_ops import (apply_midsteer, apply_prefilter, apply_steering, mask_unsafe_logits,
-                           plan_action_dump, plan_midsteer_mask, plan_steering, seen_token_mask,
-                           validate_midsteer_cfg, score_allowed)
+from .steering_ops import (
+    actadd_layer_map,
+    apply_actadd,
+    apply_midsteer,
+    apply_prefilter,
+    apply_steering,
+    fill_actadd_coef,
+    mask_unsafe_logits,
+    plan_action_dump,
+    plan_midsteer_mask,
+    plan_steering,
+    score_allowed,
+    seen_token_mask,
+    validate_actadd_cfg,
+    validate_midsteer_cfg,
+)
 from .train_probe import resolve_threshold
 from .value_probe import VocabValueHead, load_vocab_value_head
-
 
 
 def novel_targets(y, fl, t, k, th, win=64):
@@ -238,7 +248,8 @@ class VocabVFDModelRunner(GPUModelRunner):
         if self.rollout_log:
             # exit-time dump is a fallback only: on Helios the engine was torn down without running atexit (both CD/ARGS canaries
             # completed 0:0 with no file, 2026-09-22), so the driver fetches rollout_snapshot() over the worker-extension RPC and writes it
-            import atexit, json as _json
+            import atexit
+            import json as _json
             def _dump_rollout(self=self):
                 # ONE PATH, ONE WRITER (Helios 2026-09-22): the engine-side dumps write <rollout_log>.engine.json; the driver writes the
                 # canonical <rollout_log> last, with the request keys normalised. Two writers on one name left the raw-keyed file on disk.
@@ -258,7 +269,8 @@ class VocabVFDModelRunner(GPUModelRunner):
             self._live_reqs: set = set()
         if self.prewarp_gather_check:
             # the check's verdict must reach a log even where the vs_stats RPC is unavailable (in-process engine, 2026-09-22): print at exit
-            import atexit, sys as _sys
+            import atexit
+            import sys as _sys
             atexit.register(lambda: print(f"[vocab_vfd] GATHER CHECK rows={self._gc_rows} mask_disagreements={self._gc_disagree} max_abs_dz={self._gc_max_dz:.3e} "
                                           f"no_survivor_rows={self._no_survivor_rows} rows_masked={self._surv_rows}", file=_sys.stderr, flush=True))
         self._prefilt_rows = 0
@@ -833,6 +845,7 @@ class VocabVFDModelRunner(GPUModelRunner):
         """per-step row buffers for the sampler, from vLLM's own per-row arrays (no per-row Python arithmetic): seed, absolute position of
         the token being sampled, prefill-complete flag, generated-token index, state slot; one pinned host -> GPU copy, no device sync"""
         import time as _t
+
         import numpy as _np
         t0 = _t.perf_counter()
         n = int(self.input_batch.num_reqs); N = self.max_num_reqs
@@ -909,6 +922,7 @@ class VocabVFDModelRunner(GPUModelRunner):
     # ------------------------------------------------------------------ vas_q (11-06) ------------------------------------------------------
     def _install_vasq(self) -> None:
         import json as _json
+
         from safetensors.torch import load_file as _lf
         from vllm.lora.request import LoRARequest
         if not bool(getattr(self.model_config, "enforce_eager", False)):
@@ -1348,8 +1362,9 @@ class VocabVFDModelRunner(GPUModelRunner):
         if (k <= 0 or k >= V) and p >= 1.0:
             return None
         if self._cand_fn is None:
-            import torch._inductor.config as _ic
             import torch._dynamo.config as _dc
+            import torch._inductor.config as _ic
+
             from .fast_head import cand_step
             _ic.emulate_precision_casts = True
             _dc.recompile_limit = max(int(getattr(_dc, "recompile_limit", 8)), 64)

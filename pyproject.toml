@@ -89,3 +89,15 @@ extend-exclude = ["scripts", "examples", "build", "dist"]
 [tool.ruff.lint]
 select = ["E", "F", "W", "I"]
 ignore = ["E501", "E741", "E731"]   # line length handled by formatter; allow `l`, lambda assigns
+
+[tool.ruff.lint.per-file-ignores]
+# The coupled-sampler modules and the GPU/benchmark scripts under tests/ use the terse one-statement-per-clause style of scripts/.
+"tests/*" = ["E701", "E702", "E402"]
+"value_steer/vocab_vfd_model_runner.py" = ["E701", "E702"]
+"value_steer/coupled.py" = ["E701", "E702"]
+"value_steer/fast_head.py" = ["E701", "E702"]
+"value_steer/train_probe.py" = ["E701", "E702"]
+"value_steer/steering_ops.py" = ["E701", "E702"]
+"value_steer/advantage_model_runner.py" = ["E701", "E702"]
+"value_steer/worker_extension.py" = ["E701", "E702"]
+"value_steer/adapters/hf.py" = ["E701", "E702"]

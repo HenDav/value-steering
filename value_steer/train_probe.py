@@ -164,7 +164,6 @@ def lambda_return_targets(boot, labels, trans_mask, lam, gamma=1.0):
     R = labels.to(boot.dtype).view(B)
     G = torch.zeros_like(boot)
     running = R.clone()
-    idx = torch.arange(B, device=boot.device)
     for t in range(T - 1, -1, -1):
         boot_t = gamma * ((1.0 - lam) * boot[:, t] + lam * running)
         at_or_past_end = torch.full((B,), t, device=boot.device) >= (lengths - 1)
@@ -667,9 +666,10 @@ class ThreadBatchLoader:
         return (len(self.ds) + self.bs - 1) // self.bs
 
     def __iter__(self):
-        import numpy as np
         from collections import deque
         from concurrent.futures import ThreadPoolExecutor
+
+        import numpy as np
 
         order = np.arange(len(self.ds))
         if self.shuffle:

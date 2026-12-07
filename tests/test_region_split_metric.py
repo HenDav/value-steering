@@ -5,7 +5,9 @@ position and the generation contribution is the remainder. This is the metric th
 "credit moved into the generation region" from "nothing changed" -- the aggregate R2/AUC/leak
 cannot, which is how the shipped heads read 0.31/0.845 while their decoder was inert.
 """
-import sys, os
+import os
+import sys
+
 import pytest
 import torch
 
@@ -59,8 +61,8 @@ def test_all_prompt_gives_no_generation_credit():
 
 
 def test_r2_and_auc_helper_matches_hand_computation():
-    from train_advantage import main  # noqa: F401  (imports the module)
     import train_advantage as ta
+    from train_advantage import main  # noqa: F401  (imports the module)
     # rebuild the staticmethod without constructing the whole trainer
     src = [c for c in dir(ta)]
     assert "main" in src

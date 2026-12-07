@@ -11,7 +11,7 @@ import tempfile
 import pytest
 import torch
 
-from value_steer.value_probe import VocabValueHead, load_vocab_value_head, _vocab_arch_from_state
+from value_steer.value_probe import VocabValueHead, _vocab_arch_from_state, load_vocab_value_head
 
 H, R = 32, 8
 

@@ -6,7 +6,6 @@ real junction states: MSE gives val AUC 0.5000 with predictions pinned at 1.0000
 lr 1.7e-4 AND 1e-3; BCE at the same lr reaches 0.8772. The trainer reproduced the MSE number to
 four decimals.
 """
-import pytest
 import torch
 
 from value_steer.advantage import origin_bce

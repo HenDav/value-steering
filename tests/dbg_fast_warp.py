@@ -1,6 +1,10 @@
-import torch, inspect
+import inspect
+
+import torch
 import vllm.v1.sample.ops.topk_topp_sampler as T
+
 from value_steer.steering_ops import fast_warp_support
+
 print(inspect.getsource(T.apply_top_k_top_p_pytorch))
 g = torch.Generator(device="cuda"); g.manual_seed(0)
 R, V, k, p = 8, 262144, 20, 0.95

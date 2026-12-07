@@ -6,10 +6,9 @@ every generation-position target. Measured on the retrained heads: positionwise 
 0.739 -> 0.848 while GENERATION-region AUC fell 0.631 -> 0.588 and prompt/gen dominance rose
 16.2x -> 20.2x. These tests pin that detaching severs the path and that the two flags differ.
 """
-import pytest
 import torch
 
-from value_steer.advantage import detach_prompt_sum, dense_prefix_loss, running_value
+from value_steer.advantage import dense_prefix_loss, detach_prompt_sum, running_value
 
 
 def _setup():

@@ -16,7 +16,7 @@ import torch
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
-from certify_blocks import block_width, trivial_width                        # noqa: E402
+from certify_blocks import block_width, trivial_width  # noqa: E402
 
 H, LAM = 12, 1e-3
 

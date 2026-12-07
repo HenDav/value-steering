@@ -1,6 +1,8 @@
 """ARGS pick with the candidate pi_T vs the full-softmax pi_T (the runner's eager path): count differing picks on random + peaked rows"""
 import torch
+
 from value_steer.steering_ops import candidate_warp
+
 g = torch.Generator(device="cuda"); g.manual_seed(3); bad = tot = 0
 for V, k in ((262144, 10), (248320, 10)):
     for w in (0.001, 0.5, 1.0, 1.5, 2.0):

@@ -193,7 +193,7 @@ def test_collator_and_centering_on_a_real_cache(tmp_path):
 def test_zero_init_head_gives_exactly_the_base_policy(tmp_path):
     """arch=bilinear starts at f == 0, so A == 0 and q_lambda == pi for every lambda (spec 2)."""
     from scripts.train_advantage import AdvantageCollator, NucleusCacheDataset, _support_baseline
-    from value_steer.advantage import centered_advantage, tilt_weights
+    from value_steer.advantage import tilt_weights
     from value_steer.value_probe import VocabValueHead
     d = str(tmp_path)
     W, V = _build_cache(d)

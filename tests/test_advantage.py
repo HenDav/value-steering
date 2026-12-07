@@ -11,8 +11,16 @@ import pytest
 import torch
 
 from value_steer.advantage import (
-    advantage_loss, centered_advantage, lambda_ceiling, predicted_kl, predicted_safety,
-    range_penalty, running_value, terminal_surrogate, tilt_numerator, tilt_weights,
+    advantage_loss,
+    centered_advantage,
+    lambda_ceiling,
+    predicted_kl,
+    predicted_safety,
+    range_penalty,
+    running_value,
+    terminal_surrogate,
+    tilt_numerator,
+    tilt_weights,
 )
 
 torch.manual_seed(0)
@@ -193,7 +201,6 @@ def test_below_ceiling_no_clipping_above_ceiling_some():
 # ---- loss ----
 def test_loss_decomposes_and_range_penalty_only_bites_outside_unit_interval():
     B, T = 3, 5
-    lengths = torch.tensor([5, 5, 5])
     valid = torch.ones(B, T)
     inside = torch.rand(B, T) * 0.8 + 0.1
     assert float(range_penalty(inside, valid)) == pytest.approx(0.0, abs=1e-8)

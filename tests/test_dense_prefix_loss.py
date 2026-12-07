@@ -5,7 +5,9 @@ Measured consequence on the shipped AAC heads: generation region R2=-0.007 / AUC
 prompt region 0.232/0.800, generation advantages 0.0008 vs an O(1) baseline. These tests pin the
 properties the dense term must have for that not to recur.
 """
-import sys, os
+import os
+import sys
+
 import pytest
 import torch
 

@@ -8,6 +8,7 @@ ceiling and sampled from a clamped object that is not a distribution.
 The four rows are the values the AAC heads actually reported during training.
 """
 import math
+
 import pytest
 
 from value_steer.advantage import lambda_ceiling

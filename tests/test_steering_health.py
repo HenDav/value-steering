@@ -3,7 +3,6 @@
 Every threshold here is anchored to a measured value from the shipped heads, so the test
 doubles as the record of what the failure looked like.
 """
-import pytest
 from value_steer.advantage import steering_health
 
 # what wr1.0 actually measured: generation-region |A|, V_hat, E[S_hat|S=0], learned origin c

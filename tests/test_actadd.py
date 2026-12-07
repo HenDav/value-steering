@@ -2,7 +2,12 @@
 import pytest
 import torch
 
-from value_steer.steering_ops import actadd_layer_map, apply_actadd, fill_actadd_coef, validate_actadd_cfg
+from value_steer.steering_ops import (
+    actadd_layer_map,
+    apply_actadd,
+    fill_actadd_coef,
+    validate_actadd_cfg,
+)
 
 
 def _fill(positions, req_idx, start, factor, n, m=16):
@@ -68,6 +73,7 @@ def test_validator_refusals():
 
 def test_presence_penalty_teacher_forced_matches_stepwise_loop():
     import torch
+
     from value_steer.steering_ops import presence_penalty_teacher_forced
     g = torch.Generator().manual_seed(0)
     T, V = 37, 50

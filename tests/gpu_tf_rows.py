@@ -5,15 +5,20 @@ logprobs (top-k K, then top-p P, renormalised; T = 1). d_tf = log setting(row) -
 rows = base; rev: setting = base, rows = LoRA). Prefill and decode numerics differ (a per-row noise floor), but the noise has no direction:
 a replay that computes the wrong law shows as a TR gap and a mean d gap well outside it. Rows ending in EOS are reported apart, and with the
 EOS step left out, to test whether the replay drops the last step."""
-import json, math, sys
+import json
+import math
+import sys
+
 ROWS, MODEL, LORA, K, P, DIR = sys.argv[1:7]
 K, P = int(K), float(P)
 sys.path.insert(0, __import__("os").path.join(__import__("os").path.dirname(__file__), "..", "paper"))
 import ss_vllm_lora_alias_patch as _ap
+
 _ap.apply()
 from vllm import LLM, SamplingParams
 from vllm.inputs import TokensPrompt
 from vllm.lora.request import LoRARequest
+
 res = json.load(open(ROWS)); rows = res["rows_full"]
 llm = LLM(model=MODEL, dtype="bfloat16", max_model_len=8192, gpu_memory_utilization=0.80, enable_prefix_caching=False, enable_lora=True, max_loras=1,
           max_lora_rank=16, max_logprobs=K, seed=0, limit_mm_per_prompt={"image": 0, "video": 0, **({"audio": 0} if "gemma" in MODEL.lower() else {})})

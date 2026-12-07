@@ -10,12 +10,13 @@ separation, which is BACKWARDS here -- both healthy heads have a SMALLER separat
 saturated one, because their probabilities live near 0 where a tiny absolute gap is a large
 rank gap. Judge by AUC (information) and the c(alpha) span (usable level).
 """
-import sys, os
+import os
+import sys
+
 import pytest
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "scripts"))
-from train_td_lambda import head_health, _auc  # noqa: E402
-
+from train_td_lambda import _auc, head_health  # noqa: E402
 
 # (name, c(alpha) curve, discrim, expect_no_signal, expect_saturated)
 CASES = [
@@ -52,7 +53,8 @@ CASES = [
 def test_head_health_flags(name, curve, discrim, no_sig, sat):
     ws = " ".join(head_health(curve, discrim))
     assert ("NO signal" in ws) is no_sig, f"{name}: signal flag wrong -> {ws!r}"
-    assert ("SATURATED" in ws) is sat, f"{name}: saturation flag wrong -> {ws!r}"
+    # the saturation warning reads "HIGH AND FLAT" since its 2026-09-04 rewording (train_td_lambda.head_health)
+    assert ("HIGH AND FLAT" in ws) is sat, f"{name}: saturation flag wrong -> {ws!r}"
 
 
 def test_separation_is_not_comparable_across_losses():

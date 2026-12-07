@@ -10,7 +10,6 @@ These tests are static + structural on purpose: they run without vLLM, so CI cat
 entry point that forgets to pin BEFORE anyone spends GPU time on numbers from the wrong law.
 """
 import ast
-import os
 import pathlib
 
 import pytest
