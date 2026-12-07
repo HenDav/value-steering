@@ -8,16 +8,40 @@ authors:
     email: hen.davidov@stats.ox.ac.uk
     affiliation: "University of Oxford"
 license: Apache-2.0
-repository-code: "https://github.com/HenDav/value-steering"
-version: 0.2.0
+repository-code: "https://github.com/HenDav/value-steer"
+version: 0.3.0
 keywords:
   - vLLM
   - value steering
   - inference-time intervention
+  - Q-filtered decoding
   - value-filtered decoding
   - safety
 # The two methods this library implements.
 references:
+  - type: article
+    title: "Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths"
+    authors:
+      - family-names: Davidov
+        given-names: Hen
+        affiliation: "University of Oxford"
+      - family-names: Einbinder
+        given-names: Bat-Sheva
+        affiliation: "Technion - Israel Institute of Technology"
+      - family-names: Gal
+        given-names: Yarin
+        affiliation: "University of Oxford"
+      - family-names: Romano
+        given-names: Yaniv
+        affiliation: "Technion - Israel Institute of Technology"
+      - family-names: Teh
+        given-names: Yee Whye
+        affiliation: "University of Oxford"
+      - family-names: Rebeschini
+        given-names: Patrick
+        affiliation: "University of Oxford"
+    year: 2026
+    url: "https://github.com/HenDav/qfd"
   - type: conference-paper
     title: "Knowing When to Quit: A Principled Framework for Dynamic Abstention in LLM Reasoning"
     authors:

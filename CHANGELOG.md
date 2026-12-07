@@ -6,6 +6,33 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.3.0]
+
+### Added
+- **Q-Filtered Decoding (QFD), `value_steer.qfd`: the recommended method.** A QFD head is one matrix
+  `M` [H, H] on the final hidden state, read through the model's own logits projection; at each step QFD
+  removes the candidates whose estimated success probability is below a calibrated threshold and samples
+  from the base law renormalised over the rest.
+  - `QHead.from_pretrained` / `save_pretrained` in a Hugging Face layout (`model.safetensors` +
+    `config.json`, specified in `docs/qfd_hub_format.md`).
+  - `make_engine(model, head, levels=..., law=...)`: a vLLM 0.19.1 engine with QFD's coupled sampler
+    (counter-based Gumbel noise per (seed, position, token), so QFD's generation equals the base
+    generation of the same seed up to its first filtered token); `generate(engine, prompts, level=...,
+    seed=...)` returns QFD's and the base model's generations and, optionally, the per-request coupled
+    records.
+  - Training: `capture_engine` + `collect_features` (vLLM rollouts with hidden-state capture into a
+    feature cache), `train_q_head`, and `calibrate(head, validation_cache, levels)` (conformal
+    thresholds).
+  - `QFDModelRunner` / `QFDWorker` are open to subclassing (the head loader, extra per-request fields of
+    the coupled state, extra modes and per-step statistics); the paper's baselines are such a subclass in
+    [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
+  - CPU tests: `tests/test_qfd_sampler.py`, `tests/test_qfd_head.py`.
+- Dependency: `safetensors`.
+
+### Unchanged
+- Dynamic abstention and value-filtered decoding (`value_steer.worker`, `value_probe`, `calibration`, …)
+  work as before; `value_steer.qfd` does not import them.
+
 ## [0.2.0] - 2026-08-10
 
 ### Added
@@ -115,7 +142,8 @@ Initial public release.
 - The VFD CUDA-graph/compile path is **single-stream only**; eager (`enforce_eager=True`) is the
   correct serving default for all batch sizes.
 
-[Unreleased]: https://github.com/HenDav/value-steering/compare/v0.2.0...HEAD
-[0.2.0]: https://github.com/HenDav/value-steering/compare/v0.1.1...v0.2.0
-[0.1.1]: https://github.com/HenDav/value-steering/compare/v0.1.0...v0.1.1
-[0.1.0]: https://github.com/HenDav/value-steering/releases/tag/v0.1.0
+[Unreleased]: https://github.com/HenDav/value-steer/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/HenDav/value-steer/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/HenDav/value-steer/compare/v0.1.1...v0.2.0
+[0.1.1]: https://github.com/HenDav/value-steer/compare/v0.1.0...v0.1.1
+[0.1.0]: https://github.com/HenDav/value-steer/releases/tag/v0.1.0

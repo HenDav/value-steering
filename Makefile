@@ -17,7 +17,7 @@ gpu-test:
 	@# allocator), so running the whole suite in one process accumulates engines and OOMs later
 	@# tests at init. Run each GPU test in its OWN process (process exit frees everything).
 	@rc=0; \
-	for t in $$(pytest tests/test_gpu_behavioral.py tests/test_gpu_smoke.py -m gpu --collect-only -q 2>/dev/null | grep '::'); do \
+	for t in $$(pytest tests/test_gpu_behavioral.py tests/test_gpu_smoke.py tests/test_qfd_gpu.py tests/test_qfd_gemma_regression.py -m gpu --collect-only -q 2>/dev/null | grep '::'); do \
 		echo "=== $$t ==="; \
 		pytest "$$t" -q -m gpu -p no:cacheprovider || rc=1; \
 	done; \
