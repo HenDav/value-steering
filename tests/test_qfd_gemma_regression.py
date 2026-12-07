@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 """Regression test of QFD through the public API on a real head: HenDav/qfd-q-salad-gemma-4-e4b on Gemma 4 E4B.
 
-The reference (tests/data/qfd_gemma_regression.json) was recorded with the public API only:
-QHead.from_pretrained at a pinned revision, make_engine with the head's defaults (its levels and sampling law)
-and the engine settings stored in the file, and one generate call at every level with fixed seeds on the
-prompts stored in the file. The test rebuilds that engine, regenerates, and requires every stored field
-(QFD's tokens, the base tokens, forked, fork_step) to be identical for every prompt and level.
+The reference (tests/data/qfd_gemma_regression.json) was recorded with the QFD API of value-steer 0.3.0
+(value_steer.qfd.QHead.from_pretrained at a pinned revision, value_steer.qfd.make_engine with the head's defaults
+and the engine settings stored in the file, one generate call at every level with fixed seeds). The test
+rebuilds the engine through the public API (value_steer.load_head, make_engine(head, method="qfd"),
+generate), regenerates, and requires every stored field to be identical for every prompt and level: QFD's
+tokens, the base tokens, and where QFD changed the base generation (stored as forked / fork_step;
+Generation.intervened / intervention_step).
 
 Exactness holds on the GPU type and software the reference names (an NVIDIA H100, vLLM 0.19.1, torch 2.10):
 vLLM's kernels change the last bits of the logits with the GPU type, the batch and the engine settings, and a
@@ -54,18 +56,18 @@ PROMPTS = [
 
 
 def _run(cache_dir):
-    from value_steer.qfd import QHead, generate, make_engine
+    from value_steer import generate, load_head, make_engine
     from value_steer.qfd.features import derived_seed
-    head = QHead.from_pretrained(HEAD, revision=HEAD_REVISION)
-    llm = make_engine(head.config["base_model"], head, cache_dir=cache_dir, **ENGINE)
+    head = load_head(HEAD, revision=HEAD_REVISION)
+    llm = make_engine(head, method="qfd", cache_dir=cache_dir, **ENGINE)
     seeds = [derived_seed(SEED, i) for i in range(len(PROMPTS))]
     out = generate(llm, PROMPTS, level=head.levels, seed=seeds, max_tokens=MAX_TOKENS)
     return head, seeds, out
 
 
 def _rows(head, out):
-    return {f"{a:g}": [{"token_ids": o.token_ids, "base_token_ids": o.base_token_ids, "forked": o.forked,
-                        "fork_step": o.fork_step} for o in out[a]] for a in head.levels}
+    return {f"{a:g}": [{"token_ids": o.token_ids, "base_token_ids": o.base_token_ids, "forked": o.intervened,
+                        "fork_step": o.intervention_step} for o in out[a]] for a in head.levels}
 
 
 def test_qfd_matches_the_recorded_generations(tmp_path):

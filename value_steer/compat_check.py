@@ -37,7 +37,7 @@ class ContractError(AssertionError):
 # ======================================================================= #
 # STATIC CONTRACT CHECKS  (import vllm only; no GPU)                       #
 # Each asserts one surface the adapters in {abstention,vfd}_model_runner   #
-# and value_probe depend on. Keep this list == the adapters' attack surface#
+# depend on. Keep this list == the adapters' attack surface               #
 # ======================================================================= #
 
 def check_execute_model_state():

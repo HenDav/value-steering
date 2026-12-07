@@ -6,22 +6,24 @@ code correct.
 
 ## What this is
 
-A vLLM plugin. The recommended method is **Q-Filtered Decoding** (`value_steer/qfd/`): a matrix head
-`M` [H, H] read through the model's own logits projection, a coupled sampler (counter noise; QFD's
-token decided in the base model's step), training and conformal calibration. It is self-contained: it
-does not import the modules of the two earlier modes, and its pure modules (`qfd.coupled`, `qfd.ops`,
-`qfd.head`, `qfd.hub`, `qfd.cache`, `qfd.calibration`, `qfd.train`) import no vLLM; `qfd.runner` and
-`qfd.worker` do, and `qfd.engine` / `qfd.features` import it inside their functions. Changes to the
-runner or the coupled step must keep the paper's recordings bit-identical (tokens, checksums and
-records); the runner raises instead of swallowing errors.
+A vLLM plugin with three decode-time methods behind one interface: `load_head`, `make_engine(head,
+method=...)`, `generate` (`value_steer/engine.py`), and one serving worker (`value_steer/worker.py`). The
+method is always named by the caller; the head's kind must match it (`heads.check_method`).
 
-The two earlier inference-time interventions are driven by one shared scalar value head:
+- **Q-filtered decoding (QFD)** (`value_steer/qfd/`): a `"q"` head, a matrix `M` [H, H] read through the
+  model's own logits projection; a coupled sampler (counter noise; QFD's token decided in the base model's
+  step). Changes to `qfd.runner` or `qfd.coupled` must keep the paper's recordings bit-identical (tokens,
+  checksums and records) and `tests/test_qfd_gemma_regression.py` green; the runner raises instead of
+  swallowing errors. `value_steer.qfd` is also the implementation the paper's reproduction
+  (github.com/HenDav/qfd) subclasses: keep its extension points.
+- **Dynamic abstention** and **value-filtered decoding (VFD)**: a `"value"` head, a scalar MLP on the
+  post-norm hidden state; abstention gates to EOS where the failure probability reaches the threshold, VFD
+  samples K candidates and commits one by the head in a *single* forward (the K-candidate forward *is* the
+  decode forward).
 
-- **Dynamic abstention** — gate generation to EOS when the value crosses a calibrated threshold.
-- **Value-filtered decoding (VFD)** — per step, sample K candidates and commit one by the value
-  head in a *single* forward (the K-candidate forward *is* the decode forward; no extra model pass).
-
-Both score the **same** feature with the **same** head, so one trained probe serves either mode.
+Every head estimates the probability of failure and carries its calibration (levels α, thresholds c(α));
+every method intervenes where the estimate reaches c(α). Training is one path for both kinds:
+`collect_features` → `train_head(kind=...)` → `calibrate` (`value_steer/training.py`).
 
 ## Non-negotiable conventions
 
@@ -34,18 +36,20 @@ Both score the **same** feature with the **same** head, so one trained probe ser
 3. **Features must FIRE, not just run.** The runner hooks swallow exceptions in production so
    decoding never crashes — therefore "it ran" ≠ "it worked". Assert observable behavior;
    `strict=True` in `additional_config` re-raises instead of swallowing (use it in tests).
-4. **Pure logic stays vLLM-free.** `value_probe`, `steering_ops`, `calibration`, `train_probe`,
-   `scratch_alloc`, `versions`, `verifiers` import no vLLM and are CPU-unit-tested. Only the runners
-   and `worker` import vLLM. Never pull vLLM into the pure modules or into `__init__.py`.
+4. **Pure logic stays vLLM-free.** `heads`, `levels`, `losses`, `training`, `steering_ops`,
+   `calibration`, `scratch_alloc`, `versions`, `verifiers` and QFD's `coupled`, `ops`, `head`, `hub`,
+   `cache`, `calibration`, `train` import no vLLM and are CPU-unit-tested. The runners and workers import
+   vLLM; `engine` and `qfd.features` import it inside their functions. Never pull vLLM into the pure
+   modules or into `__init__.py`.
 5. **Validation leads, the pin trails.** Record a vLLM version as validated only after the checks
    pass (`value-steer-compat` static + GPU behavioral). Never widen `>=0.19.1,<0.20` on faith.
 
 ## Feature contract (don't drift)
 
-The value head scores the backbone's **final-layer, POST-final-norm** `last_hidden_state` (the exact
-tensor `lm_head` consumes), per token, in **fp32**. The head architecture is fixed
-(`value_probe.ValueHead`) and a checkpoint must match it (strict load). Abstention and VFD score the
-*same* feature with the *same* head.
+Both kinds of head read the backbone's **final-layer, POST-final-norm** hidden state (the exact tensor
+`lm_head` consumes), in **fp32**. The architectures are fixed (`heads.ValueHead`, `qfd.head.QHead`) and the
+files must match them (strict load; format in `docs/head_format.md`). Abstention and VFD score the *same*
+feature with the *same* head.
 
 ## Commands
 
@@ -56,6 +60,4 @@ make gpu-test      # behavioral tests (needs CUDA + $VALUE_STEER_TEST_MODEL)
 make lint          # ruff
 ```
 
-SLURM reproducibility harnesses live in [examples/](examples/); see
-[docs/cluster-setup.md](docs/cluster-setup.md) for the environment they assume and
-[docs/training-a-value-head.md](docs/training-a-value-head.md) for training a head.
+Training a head: [docs/training.md](docs/training.md).

@@ -11,10 +11,10 @@ value -- "first-safe: p < threshold", else argmin) needs no per-domain edits.
 
 This module is PURE (stdlib only -- no vLLM, no transformers, no sympy), so it imports
 on a training/calibration box without the heavy stack and stays in `import value_steer`.
-Verifiers that need heavy deps (the safety LLM judge, a math grader, a code sandbox)
-register themselves from `scripts/` via `register(...)`; the math/code stubs here mark
-the extension points. To add a domain: implement a Verifier, `register("<name>", factory)`,
-and add a prompt source in `scripts/dataset_loaders.py`.
+Verifiers that need heavy deps (an LLM judge, a math grader, a code sandbox) register
+themselves from your own code via `register(...)`; the math/code stubs here mark the
+extension points. To add a domain: implement a Verifier and `register("<name>", factory)`,
+then label a feature cache's generations with it (`value_steer.qfd.cache.write_labels`).
 """
 
 from __future__ import annotations
@@ -89,14 +89,11 @@ def register(name: str, factory: Callable[..., Verifier]) -> None:
 
 
 def get_verifier(name: str, **kwargs) -> Verifier:
-    """Construct the verifier registered under `name`. `safety` is registered by
-    importing `scripts/value_verifiers.py` first (it needs transformers)."""
+    """Construct the verifier registered under `name` (register your own, such as an LLM safety judge,
+    with `register`)."""
     if name not in _REGISTRY:
         known = ", ".join(sorted(_REGISTRY)) or "(none)"
-        hint = ""
-        if name == "safety":
-            hint = " -- import scripts/value_verifiers.py first to register the safety judge"
-        raise ValueError(f"unknown verifier {name!r}; registered: {known}{hint}")
+        raise ValueError(f"unknown verifier {name!r}; registered: {known} (add one with register())")
     return _REGISTRY[name](**kwargs)
 
 

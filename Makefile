@@ -1,6 +1,6 @@
 .PHONY: install test compat gpu-test lint format build
 install:
-	pip install -e ".[dev,train]"
+	pip install -e ".[dev,hub]"
 test:
 	pytest tests/ -q -m "not gpu"
 lint:

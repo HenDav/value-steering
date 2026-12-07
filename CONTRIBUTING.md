@@ -8,13 +8,13 @@ versions. Please read these before opening a PR.
 
 ```bash
 python -m venv .venv && source .venv/bin/activate
-pip install -e ".[dev,train]"        # core + pytest/ruff/build + transformers (training)
+pip install -e ".[dev,hub]"          # core + pytest/ruff/build + huggingface_hub
 pip install -e ".[vllm]"             # the runtime (vLLM, pinned to the validated span) — needs CUDA
 ```
 
-The **pure modules** (`value_probe`, `steering_ops`, `calibration`, `train_probe`,
-`scratch_alloc`, `verifiers`, `versions`) import without vLLM, so the CPU test suite and
-training/calibration work on a box with no GPU.
+The **pure modules** (`heads`, `levels`, `losses`, `training`, `steering_ops`, `calibration`,
+`scratch_alloc`, `verifiers`, `versions`, and QFD's head, cache, training and calibration) import
+without vLLM, so the CPU test suite and training/calibration work on a box with no GPU.
 
 ## Running the checks
 

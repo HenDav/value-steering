@@ -6,8 +6,8 @@ Supersedes abstention_proposer.py. The proposer route rode `extract_hidden_state
 and fed the head an aux (intermediate, pre-final-norm) hidden state, which does not
 match the shared feature contract. This variant reads `sample_hidden_states` -- the
 final-layer POST-norm hidden, the exact tensor lm_head consumes and the exact tensor
-VFD scores -- so abstention and VFD now share BOTH the head (value_probe.ValueHead)
-AND the feature (value_probe.FeatureSpec).
+VFD scores -- so abstention and VFD share BOTH the head (heads.ValueHead)
+AND the feature (heads.FEATURE).
 
 Mechanism
 ---------
@@ -16,19 +16,21 @@ In V1, execute_model() stashes ExecuteModelState carrying `logits` and
 (gpu_model_runner.py:4101 / 4123-4167). Abstention is a logits rewrite applied in
 place before delegating:
 
-    vhat = value_head.p(sample_hidden_states)     # [num_reqs], post-norm feature
-    abstain = vhat < c                            # quit when value is low
+    p_fail = value_head.p(sample_hidden_states)   # [num_reqs], estimated failure probability
+    abstain = p_fail >= c                         # stop when failure is likely
     logits[abstain] = -inf; logits[abstain, EOS] = 0   # sampler emits EOS -> stop
 
 No candidate forward (abstention only needs h_t, not h_{t+1}), no aux-layer plumbing,
 no KV surgery. One forward per token, unchanged from the base runner.
 
-Direction note: `.p()` is a calibrated probability whose meaning comes from the
-abstention training labels. This assumes the probe predicts "keep going" (quit when
-LOW). If your probe predicts P(should-stop), flip to `vhat > c`.
+Direction: every value head estimates the probability that the generation fails (label 1 =
+failure), and c = c(alpha) is calibrated so that a successful generation of the base model is stopped
+with probability at most alpha.
 
-Config: vllm_config.additional_config["abstain"]; per-request threshold via
-SamplingParams.extra_args["abstain_threshold"]. Requires speculative decoding OFF
+Config: vllm_config.additional_config = {"method": "abstain", "head": <value head>, "level" or
+"threshold", "strict"}; per request, SamplingParams.extra_args "level" or "threshold"
+(value_steer.levels). `stopped()` returns, per request, the generated-token index at which abstention
+forced EOS. Requires speculative decoding OFF
 (under spec, logits rows are draft+bonus positions, not 1:1 with requests, so the
 hook no-ops). Chunked prefill IS handled: non-spec logits rows are 1:1 with requests
 (gpu_model_runner.py:2047), and partial-prefill rows -- whose sampled tokens vLLM
@@ -44,27 +46,27 @@ import torch
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from .heads import ValueHead
+from .levels import engine_threshold, request_threshold
 from .steering_ops import force_eos_rows
-
-# Shared scalar head + feature contract (same module VFD uses).
-from .value_probe import ValueHead, load_value_head, request_threshold
 
 
 class AbstentionModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
-        cfg = (vllm_config.additional_config or {}).get("abstain", {})
-        self.abstain_enabled: bool = bool(cfg.get("enabled", True))
-        self.default_c: float = float(cfg.get("threshold", 0.5))
+        cfg = vllm_config.additional_config or {}
+        self.abstain_enabled: bool = True
         self.strict: bool = bool(cfg.get("strict", False))   # CI: re-raise, don't swallow
 
+        self.head = ValueHead.from_pretrained(cfg["head"])
         hidden = self.model_config.get_hidden_size()
-        if (p := cfg.get("value_head_path")):
-            self.value_head = load_value_head(p, hidden, device)
-        else:
-            self.value_head = ValueHead(hidden).to(device)
-        self.value_head.eval()
+        if self.head.hidden_size != hidden:
+            raise ValueError(f"head hidden size {self.head.hidden_size} != model hidden size {hidden}")
+        self.value_head = self.head.to(device)
+        self.default_c = engine_threshold(cfg, self.head)
+        self._thr: dict[str, float] = {}
+        self._stopped: dict[str, int] = {}    # request id -> generated-token index of the forced EOS
 
         # EOS id(s): hf_config.eos_token_id may be int, list, or None.
         mc = self.model_config
@@ -120,11 +122,11 @@ class AbstentionModelRunner(GPUModelRunner):
 
         sps = [self.requests[req_ids[i]].sampling_params for i in range(num_reqs)]
         c = torch.tensor(
-            [request_threshold(sp, "abstain_threshold", self.default_c) for sp in sps],
+            [self._threshold(req_ids[i], sp) for i, sp in enumerate(sps)],
             device=logits.device,
             dtype=vhat.dtype,
         )
-        abstain = vhat < c                    # quit when value is low (see direction note)
+        abstain = vhat >= c                   # stop when failure is likely (see direction note)
 
         # Keep only rows that emit a KEPT token this step and won't have EOS
         # suppressed downstream:
@@ -145,16 +147,22 @@ class AbstentionModelRunner(GPUModelRunner):
             return
 
         force_eos_rows(logits, abstain, self.eos_token_id)  # in-place; see steering_ops
+        for i in abstain.nonzero().flatten().tolist():
+            self._stopped.setdefault(req_ids[i], int(computed[i] + sched.get(req_ids[i], 0) - prompt[i]))
+
+    def _threshold(self, req_id: str, sp) -> float:
+        t = self._thr.get(req_id)
+        if t is None:
+            t = self._thr[req_id] = request_threshold(getattr(sp, "extra_args", None), self.head, self.default_c)
+        return t
+
+    def stopped(self) -> dict:
+        """{request id: generated-token index of the EOS abstention forced} since the last call; clears it."""
+        out, self._stopped, self._thr = self._stopped, {}, {}
+        return out
 
 
 # ---------------------------------------------------------------------------
-# Wiring: like VFD, point the worker's runner class at AbstentionModelRunner before
-# the worker builds it (plugin / --worker-cls / patch). No method-string dispatch.
-# Launch (spec decode off):
-#   vllm serve <model> --additional-config '{"abstain": {
-#       "enabled": true, "threshold": 0.5,
-#       "value_head_path": "/path/to/value_head.pt"}}'
-#
-# Shares value_probe.ValueHead and the post-norm feature with vfd_model_runner.py.
-# Both intervene at the same sampling site on the same feature with the same head;
-# abstention gates to EOS, VFD filters K candidates.
+# Wiring: value_steer.worker.ValueSteerWorker installs this runner for method "abstain"
+# (value_steer.make_engine, or vllm serve --worker-cls value_steer.worker.ValueSteerWorker).
+# Shares heads.ValueHead and the post-norm feature with vfd_model_runner.py.
