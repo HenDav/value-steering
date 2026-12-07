@@ -24,6 +24,7 @@ caches/
 
 # Datasets / prompt files (derived from external corpora; not redistributed here)
 data/
+!tests/data/
 
 # SLURM job logs + research output dirs (regenerated, cluster-specific)
 *.out
