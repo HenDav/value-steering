@@ -46,10 +46,18 @@ successful generation, `Q̂`, falls below a threshold, and samples from the base
 renormalised over the remaining tokens. `Q̂` for every token comes from one `H × H` matrix `M` applied to
 the model's final hidden state and read through the model's own language-model head,
 `Q̂ = 1 − σ(lm_head(M h))`: the base model's weights stay frozen and the cost is one extra product with
-the output embedding per step. The threshold is set by a level `α`, the fraction of the base model's
-successful validation generations that QFD may fail to retain. QFD's sampler is coupled with the base
-model's: with the same seed, QFD's generation equals the base generation until the first step where
-the base token is filtered out.
+the output embedding per step. QFD has three steps:
+
+1. **Train the head.** Sample the base model on training prompts, label each generation with your
+   success criterion, and fit `M` so that `1 − Q̂` predicts failure at every token of a generation.
+2. **Calibrate the thresholds.** On held-out validation generations of the base model, take each
+   successful generation's highest failure probability over its tokens. The threshold `c(α)` is the
+   conformal quantile of level `1 − α` of these maxima. For prompts exchangeable with the validation
+   prompts, QFD therefore leaves a successful base generation unchanged with probability at least
+   `1 − α`: lower `α` changes fewer successful generations, higher `α` filters more.
+3. **Decode.** At each step, remove the candidates whose failure probability `1 − Q̂` reaches `c(α)`.
+   QFD's sampler is coupled with the base model's: with the same seed, QFD's generation equals the base
+   generation until the first step where the base token is filtered out.
 
 ```bash
 pip install "value-steer[vllm]"
@@ -89,7 +97,11 @@ cache.merge("rollouts/all", [("rollouts/train", "train"), ("rollouts/val", "val"
 head = train_q_head("rollouts/all", "my_head", config={"base_model": model, "sampling": law})
 ```
 
-`calibrate(head, validation_cache, levels)` recalibrates an existing head. The head format is
+`train_q_head` trains on the cache's `train` generations, keeps the epoch with the lowest validation loss,
+and calibrates `c(α)` on the `val` generations (levels 0.05, 0.25, 0.45, 0.65, 0.85 by default), so the
+returned head is ready to decode with. `calibrate(head, validation_cache, levels)` recalibrates an existing
+head, for example on new validation data or at other levels, and returns the thresholds and the number of
+successful generations they rest on. The head format is
 specified in [docs/qfd_hub_format.md](docs/qfd_hub_format.md). The paper's experiments (nine
 task–model pairs, every baseline, every figure) are reproduced by
 [github.com/HenDav/qfd](https://github.com/HenDav/qfd), which runs on this package.
