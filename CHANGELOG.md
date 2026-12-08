@@ -29,7 +29,9 @@ decoding is unchanged (its regression test reproduces the 0.3.0 reference exactl
   `calibrate(head, cache, levels)`. The value head keeps its recipe (focal + temporal-coherence loss) and is
   trained on the same feature cache as QFD heads. `collect_features(chat_template=...)` for models
   without one.
-- `convert_legacy("<name>.bin")`: value heads saved with a `.bin.meta.json` sidecar, converted bit for bit.
+- `load_head("<owner>/<repo>/<folder>")` reads a head from a folder of a Hub repository. The safety value
+  heads on `HenDav/value-steer-safety-head` are now in this format, one folder per head (their `.bin` files
+  are gone; weights and thresholds unchanged).
 - The VFD and abstention runners report, per request, their first intervention (`interventions()` /
   `stopped()`).
 - GPU tests: QFD through `make_engine` / `generate` and through the server path; VFD and abstention end to

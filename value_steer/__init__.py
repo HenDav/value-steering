@@ -21,13 +21,13 @@ __version__ = "0.4.0"
 
 from . import calibration, steering_ops, verifiers
 from .engine import Generation, generate, make_engine
-from .heads import ValueHead, convert_legacy, load_head
+from .heads import ValueHead, load_head
 from .qfd.features import capture_engine, collect_features
 from .qfd.head import QHead
 from .training import calibrate, train_head
 
 __all__ = [
-    "load_head", "make_engine", "generate", "Generation", "QHead", "ValueHead", "convert_legacy",
+    "load_head", "make_engine", "generate", "Generation", "QHead", "ValueHead",
     "capture_engine", "collect_features", "train_head", "calibrate",
     "calibration", "steering_ops", "verifiers", "__version__",
 ]

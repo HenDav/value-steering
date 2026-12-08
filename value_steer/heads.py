@@ -13,9 +13,8 @@ Two kinds, each for its own methods:
   "value"  ValueHead: a scalar MLP on the post-final-norm hidden state, one estimate per state.
            Value-filtered decoding (method="vfd") and dynamic abstention (method="abstain").
 
-Both are stored in the Hugging Face layout, a model repository or a local directory with
-`model.safetensors` and `config.json` (docs/head_format.md). `load_head` reads either kind;
-`convert_legacy` converts a value head saved as `<name>.bin` + `<name>.bin.meta.json`.
+Both are stored in the Hugging Face layout, a model repository (or a folder of one) or a local directory
+with `model.safetensors` and `config.json` (docs/head_format.md). `load_head` reads either kind.
 """
 from __future__ import annotations
 
@@ -197,52 +196,16 @@ def _local_dir(path_or_repo: str, revision: str | None = None, **download_kwargs
     if os.path.isfile(path):
         if path.endswith(".safetensors") or path.endswith(CONFIG_NAME):
             return os.path.dirname(os.path.abspath(path))
-        raise ValueError(f"{path}: a head is a directory with {WEIGHTS_NAME} and {CONFIG_NAME} "
-                         "(convert a .bin head with value_steer.convert_legacy)")
+        raise ValueError(f"{path}: a head is a directory with {WEIGHTS_NAME} and {CONFIG_NAME}")
     try:
         from huggingface_hub import snapshot_download
     except ImportError as e:   # pragma: no cover
         raise ModuleNotFoundError(f"{path} is not a local file or directory; loading a head from the "
                                   "Hugging Face Hub needs `pip install huggingface_hub`") from e
-    return snapshot_download(path, revision=revision, allow_patterns=[WEIGHTS_NAME, CONFIG_NAME],
-                             **download_kwargs)
+    # A repository id is "owner/name"; anything after it is a folder of the repository holding the head.
+    parts = path.strip("/").split("/")
+    repo, folder = "/".join(parts[:2]), "/".join(parts[2:])
+    files = [f"{folder}/{name}" if folder else name for name in (WEIGHTS_NAME, CONFIG_NAME)]
+    root = snapshot_download(repo, revision=revision, allow_patterns=files, **download_kwargs)
+    return os.path.join(root, folder) if folder else root
 
-
-# ---------------------------------------------------------------- legacy value heads
-def convert_legacy(bin_path: str, out_dir: str | None = None, overwrite: bool = False, **config) -> ValueHead:
-    """A value head saved as `<name>.bin` (the state dict of the MLP) with an optional `<name>.bin.meta.json`
-    sidecar ({"feature_spec", "threshold", "meta": {"base_model", "hidden_size", "calibration": {"alphas",
-    "thresholds", ...}, ...}}), as a ValueHead; written to `out_dir` in the Hugging Face layout when given.
-    `config` adds or overrides keys of the new config.json (for example base_model_revision, sampling)."""
-    state = torch.load(bin_path, map_location="cpu")
-    if not isinstance(state, dict) or "0.weight" not in state:
-        raise ValueError(f"{bin_path} is not a value-head state dict (keys 0.weight, 0.bias, 2.weight, ...)")
-    side = bin_path + ".meta.json"
-    sidecar = json.load(open(side, encoding="utf-8")) if os.path.exists(side) else {}
-    meta = dict(sidecar.get("meta") or {})
-    cal = meta.pop("calibration", None) or {}
-    hidden = int(state["0.weight"].shape[1])
-    if meta.get("hidden_size", hidden) != hidden:
-        raise ValueError(f"sidecar hidden_size {meta['hidden_size']} != weights {hidden}")
-    new = {"base_model": meta.pop("base_model", None), "task": meta.pop("dataset", None)}
-    if cal.get("alphas"):
-        new["levels"], new["failure_thresholds"] = list(cal["alphas"]), list(cal["thresholds"])
-    elif sidecar.get("threshold") is not None and meta.get("cal_tau") is not None:
-        new["levels"], new["failure_thresholds"] = [float(meta["cal_tau"])], [float(sidecar["threshold"])]
-    training = {k: v for k, v in meta.items() if k not in ("hidden_size", "polarity")}
-    if cal:
-        training["calibration"] = {k: v for k, v in cal.items() if k not in ("alphas", "thresholds")}
-    if training:
-        new["training"] = training
-    if sidecar.get("feature_spec"):
-        new["feature"] = {**FEATURE, **{k: v for k, v in sidecar["feature_spec"].items() if k != "dtype"}}
-    new.update(config)
-    head = ValueHead(hidden, {k: v for k, v in new.items() if v is not None})
-    head.net.load_state_dict({k: v.to(torch.float32) for k, v in state.items()})
-    _validate_value(head)
-    if out_dir is not None:
-        head.save_pretrained(out_dir, overwrite=overwrite)
-        head.source = out_dir
-    head.eval()
-    head.requires_grad_(False)
-    return head

@@ -1,6 +1,7 @@
 # Head format (Hugging Face layout)
 
-A head is stored as a model repository on the Hugging Face Hub, or a local directory, holding exactly two
+A head is stored as a model repository on the Hugging Face Hub (or a folder of one, named
+`<owner>/<repo>/<folder>`), or a local directory, holding exactly two
 files: `model.safetensors` (the weights) and `config.json` (the configuration). `value_steer.load_head` reads
 either kind; `QHead.save_pretrained` and `ValueHead.save_pretrained` write them.
 
@@ -71,10 +72,3 @@ The estimated failure probability of a state `h` is `sigmoid(head(h))`, computed
 state each candidate token leads to and commits the first candidate below `c`; abstention scores the
 current state and forces the end-of-sequence token when the probability reaches `c`. The failure probability
 calibrated on is that of the state after each generated token.
-
-## Converting older value heads
-
-Value heads saved before 0.4.0 are a `<name>.bin` state dict with a `<name>.bin.meta.json` sidecar
-(`{"feature_spec", "threshold", "meta": {"base_model", "hidden_size", "calibration": {"alphas",
-"thresholds", ...}}}`). `value_steer.convert_legacy("<name>.bin", out_dir)` converts one, bit for bit,
-taking the levels and thresholds from the sidecar's calibration.

@@ -127,16 +127,12 @@ outs = generate(llm, prompts, level=0.45, seed=0)
 
 Pre-trained safety value heads for VFD and abstention (Mistral-7B-Instruct-v0.3 and
 Llama-3.1-8B-Instruct, each on hh-rlhf, BeaverTails and PKU-SafeRLHF, labelled by a Llama-3.1 judge) are
-published at [`HenDav/value-steer-safety-head`](https://huggingface.co/HenDav/value-steer-safety-head) as
-`.bin` files with a calibration sidecar. `convert_legacy` turns one into a head in the current format:
+published at [`HenDav/value-steer-safety-head`](https://huggingface.co/HenDav/value-steer-safety-head), one
+folder per head (`<model>/<dataset>`):
 
 ```python
-from huggingface_hub import hf_hub_download
-from value_steer import convert_legacy
-
-repo = "HenDav/value-steer-safety-head"
-hf_hub_download(repo, "mistral/hh-rlhf.bin.meta.json")
-head = convert_legacy(hf_hub_download(repo, "mistral/hh-rlhf.bin"), "heads/mistral-hh-rlhf")
+head = load_head("HenDav/value-steer-safety-head/mistral/hh-rlhf")
+llm = make_engine(head, method="vfd", num_candidates=8)
 ```
 
 ## Serving

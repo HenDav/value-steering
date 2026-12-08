@@ -1,11 +1,11 @@
-"""Heads (CPU): the value head's files, loading either kind, the legacy converter, the method / head check,
+"""Heads (CPU): the value head's files, loading either kind, a head in a folder of a Hub repository, the method / head check,
 and thresholds from levels."""
 import json
 
 import pytest
 import torch
 
-from value_steer import QHead, ValueHead, convert_legacy, load_head
+from value_steer import QHead, ValueHead, load_head
 from value_steer.heads import check_method, head_kind
 from value_steer.levels import engine_threshold, request_threshold
 
@@ -76,26 +76,26 @@ def test_value_head_validation(tmp_path):
         head.save_pretrained(str(tmp_path / "bad2"))
 
 
-def test_convert_legacy_sidecar(tmp_path):
+def test_load_head_from_a_folder_of_a_hub_repository(tmp_path, monkeypatch):
     head = value_head()
-    torch.save(head.net.state_dict(), tmp_path / "h.bin")
-    json.dump({"feature_spec": {"layer": "final", "norm": "post", "pooling": "none", "dtype": "fp32"},
-               "threshold": None,
-               "meta": {"base_model": "org/model", "dataset": "beavertails", "hidden_size": H,
-                        "polarity": "P(undesirable)",
-                        "calibration": {"method": "conformal", "alphas": [0.05, 0.85],
-                                        "thresholds": [0.58, 0.15], "n": 10, "n_safe": 8}}},
-              open(tmp_path / "h.bin.meta.json", "w"))
-    new = convert_legacy(str(tmp_path / "h.bin"), str(tmp_path / "out"), base_model_revision="abc")
-    back = load_head(str(tmp_path / "out"))
-    assert back.levels == [0.05, 0.85] and back.failure_thresholds == [0.58, 0.15]
-    assert back.config["base_model"] == "org/model" and back.config["base_model_revision"] == "abc"
-    assert back.config["task"] == "beavertails" and back.config["training"]["calibration"]["n_safe"] == 8
+    head.save_pretrained(str(tmp_path / "snap" / "llama" / "beavertails"))
+    q_head().save_pretrained(str(tmp_path / "snap"))
+    calls = []
+
+    def snapshot_download(repo_id, revision=None, allow_patterns=None, **kw):
+        calls.append((repo_id, revision, sorted(allow_patterns)))
+        return str(tmp_path / "snap")
+
+    import huggingface_hub
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot_download)
+    back = load_head("org/heads/llama/beavertails", revision="abc")
+    assert isinstance(back, ValueHead) and back.failure_thresholds == head.failure_thresholds
     x = torch.randn(3, H)
-    assert torch.equal(new.p(x), head.p(x)) and torch.equal(back.p(x), head.p(x))
-    torch.save({"x": torch.zeros(1)}, tmp_path / "bad.bin")
-    with pytest.raises(ValueError):
-        convert_legacy(str(tmp_path / "bad.bin"))
+    assert torch.equal(back.p(x), head.p(x))
+    assert calls[-1] == ("org/heads", "abc", ["llama/beavertails/config.json", "llama/beavertails/model.safetensors"])
+    assert ValueHead.from_pretrained("org/heads/llama/beavertails").failure_thresholds == head.failure_thresholds
+    assert isinstance(load_head("org/heads"), QHead)
+    assert calls[-1] == ("org/heads", None, ["config.json", "model.safetensors"])
 
 
 def test_thresholds_from_levels():
