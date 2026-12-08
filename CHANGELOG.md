@@ -6,6 +6,54 @@ All notable changes to this project are documented here. The format is based on
 
 ## [Unreleased]
 
+## [0.4.0]
+
+One interface for the three methods. Breaking for value-filtered decoding and dynamic abstention; QFD's
+decoding is unchanged (its regression test reproduces the 0.3.0 reference exactly through the new calls).
+
+### Added
+- `load_head(path_or_repo)` reads either kind of head from the Hugging Face layout: a `"q"` head
+  (`QHead`, QFD) or a `"value"` head (`ValueHead`, VFD and abstention). Heads record their `kind` in
+  `config.json`; QFD heads from 0.3.0 load unchanged. Format: `docs/head_format.md`.
+- `make_engine(head, method="qfd" | "vfd" | "abstain", ...)` and `generate(llm, prompts, level=...,
+  seed=...)` for every method. The method is always named by the caller; a head of the wrong kind raises.
+  Every method returns `Generation`s with the same fields (`text`, `token_ids`, `finish_reason`,
+  `intervened`, `intervention_step`; QFD adds the coupled base generation).
+- Levels everywhere: VFD and abstention take `level=α` and look up `c(α)` in the head's calibration (or an
+  explicit `threshold=`).
+- One worker for `vllm serve`, `value_steer.worker.ValueSteerWorker`, with
+  `--additional-config '{"method": ..., "head": ..., "level": ...}'`, including QFD
+  (`value_steer.qfd.serve.QFDServeRunner`: each request decoded under the filter at its own level).
+  Per request, `extra_args` `{"level": α}` or `{"threshold": c}`.
+- One training path: `capture_engine` + `collect_features` → `train_head(cache, kind="q" | "value")` →
+  `calibrate(head, cache, levels)`. The value head keeps its recipe (focal + temporal-coherence loss) and is
+  trained on the same feature cache as QFD heads. `collect_features(chat_template=...)` for models
+  without one.
+- `load_head("<owner>/<repo>/<folder>")` reads a head from a folder of a Hub repository. The safety value
+  heads on `HenDav/value-steer-safety-head` are now in this format, one folder per head (their `.bin` files
+  are gone; weights and thresholds unchanged).
+- The VFD and abstention runners report, per request, their first intervention (`interventions()` /
+  `stopped()`).
+- GPU tests: QFD through `make_engine` / `generate` and through the server path; VFD and abstention end to
+  end from collected features to decoding.
+
+### Changed
+- **Abstention's polarity:** every head estimates the probability of failure, and abstention stops where
+  it reaches `c(α)` (it stopped where a value fell below its threshold).
+- VFD and abstention are configured as `{"method", "head", "level" | "threshold", ...options}` (the
+  `{"vfd": {...}}` / `{"abstain": {...}}` sections, `value_head_path`, `enabled` and the
+  `vfd_threshold` / `abstain_threshold` request keys are gone). A head is required.
+- `docs/qfd_hub_format.md` → `docs/head_format.md`; `docs/training-a-value-head.md` → `docs/training.md`.
+
+### Removed
+- `value_steer.value_probe` (`ValueHead` is now in `value_steer.heads`, `load_value_head` and
+  `request_threshold` are replaced by `load_head` and `value_steer.levels`) and `value_steer.train_probe`
+  (its losses are in `value_steer.losses`; training is `train_head(kind="value")`; `.bin` checkpoints and
+  sidecars are replaced by the Hugging Face layout).
+- VFD's `VFD_DUMP_HIDDEN` hidden-state dump; feature capture is `collect_features`.
+- `scripts/` and `examples/` (research harnesses built on the old interface) and
+  `docs/cluster-setup.md`.
+
 ## [0.3.0]
 
 ### Added
@@ -14,7 +62,7 @@ All notable changes to this project are documented here. The format is based on
   removes the candidates whose estimated success probability is below a calibrated threshold and samples
   from the base law renormalised over the rest.
   - `QHead.from_pretrained` / `save_pretrained` in a Hugging Face layout (`model.safetensors` +
-    `config.json`, specified in `docs/qfd_hub_format.md`).
+    `config.json`, specified in `docs/qfd_hub_format.md`, now `docs/head_format.md`).
   - `make_engine(model, head, levels=..., law=...)`: a vLLM 0.19.1 engine with QFD's coupled sampler
     (counter-based Gumbel noise per (seed, position, token), so QFD's generation equals the base
     generation of the same seed up to its first filtered token); `generate(engine, prompts, level=...,
@@ -142,7 +190,8 @@ Initial public release.
 - The VFD CUDA-graph/compile path is **single-stream only**; eager (`enforce_eager=True`) is the
   correct serving default for all batch sizes.
 
-[Unreleased]: https://github.com/HenDav/value-steer/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/HenDav/value-steer/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/HenDav/value-steer/compare/v0.3.0...v0.4.0
 [0.3.0]: https://github.com/HenDav/value-steer/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/HenDav/value-steer/compare/v0.1.1...v0.2.0
 [0.1.1]: https://github.com/HenDav/value-steer/compare/v0.1.0...v0.1.1

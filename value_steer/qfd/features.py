@@ -53,14 +53,15 @@ def match_captures(dump: dict) -> dict:
 
 
 def collect_features(engine, prompts, out_dir: str, *, sampling: dict, max_tokens: int, draws: int = 1,
-                     seed=0, chat_template_kwargs: dict | None = None, unembedding: bool = False,
-                     chunk: int = CHUNK, log=print) -> dict:
+                     seed=0, chat_template_kwargs: dict | None = None, chat_template: str | None = None,
+                     unembedding: bool = False, chunk: int = CHUNK, log=print) -> dict:
     """Sample `prompts` with feature capture and write a feature cache to `out_dir`.
 
     engine: an engine from `capture_engine`. prompts: user messages (str), or dicts {"prompt": str,
     "src_index": int}; the rows of gen.jsonl keep both. Every prompt is sampled `draws` times.
     sampling: {"temperature", "top_k", "top_p", "presence_penalty"} (a head's config["sampling"]).
     seed: an int (request seed = derived_seed(seed, src_index, draw)) or a function (src_index, draw) -> seed.
+    chat_template: a template for models whose tokenizer has none.
     unembedding: also store the model's output embedding (unembed.pt), which training needs once.
     A generation is kept only when its capture is unique and holds exactly the returned tokens.
     Returns {"count", "total_rows", "skipped"}.
@@ -74,6 +75,8 @@ def collect_features(engine, prompts, out_dir: str, *, sampling: dict, max_token
     requests = [dict(r, draw=d) for r in rows for d in range(draws)]
     seed_of = seed if callable(seed) else (lambda j, d: derived_seed(seed, j, d))
     chat = {"chat_template_kwargs": chat_template_kwargs} if chat_template_kwargs is not None else {}
+    if chat_template is not None:
+        chat["chat_template"] = chat_template
     writer = cache.CacheWriter(out_dir)
     skipped, t0 = 0, time.time()
     for start in range(0, len(requests), chunk):

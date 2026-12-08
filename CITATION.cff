@@ -9,7 +9,7 @@ authors:
     affiliation: "University of Oxford"
 license: Apache-2.0
 repository-code: "https://github.com/HenDav/value-steer"
-version: 0.3.0
+version: 0.4.0
 keywords:
   - vLLM
   - value steering
@@ -27,7 +27,7 @@ references:
         affiliation: "University of Oxford"
       - family-names: Einbinder
         given-names: Bat-Sheva
-        affiliation: "Technion - Israel Institute of Technology"
+        affiliation: "Department of Electrical and Computer Engineering, Technion – Israel Institute of Technology"
       - family-names: Gal
         given-names: Yarin
         affiliation: "University of Oxford"
@@ -85,7 +85,7 @@ references:
     authors:
       - family-names: Einbinder
         given-names: Bat-Sheva
-        affiliation: "Technion – Israel Institute of Technology"
+        affiliation: "Department of Electrical and Computer Engineering, Technion – Israel Institute of Technology"
       - family-names: Davidov
         given-names: Hen
         affiliation: "University of Oxford"

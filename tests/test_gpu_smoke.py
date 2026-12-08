@@ -1,112 +1,117 @@
 # SPDX-License-Identifier: Apache-2.0
+"""VFD and abstention end to end on a GPU, through the public API, on a small model ($VALUE_STEER_TEST_MODEL,
+e.g. facebook/opt-125m):
+
+    capture_engine + collect_features -> labels -> train_head(kind="value") -> calibrate
+    -> make_engine(head, method="vfd" | "abstain") -> generate
+
+The labels are synthetic (a generation "fails" when its text holds a comma); the test checks the plumbing and the
+output fields, not the head's quality: the trained head
+is calibrated on its validation generations, a threshold of 1 never intervenes, a threshold just above 0 makes
+abstention stop at the first token, and VFD's reported intervention steps lie inside the generations.
+
+Run one process per test (`make gpu-test`). Fails, never skips, without CUDA or the model.
 """
-GPU smoke test for the vLLM-backed value-head training pipeline (NOT full parity).
-
-Validates the throughput-efficient path: ONE vLLM pooling pass (scripts/vllm_extract.extract_all)
--> cached per-token features -> train_probe over FeatureDataset (feature_fn=identity, no
-per-epoch re-forward) -> checkpoint+sidecar -> load_value_head round-trip -> head SEPARATES the
-two label classes -> conformal calibration returns a threshold in (0, 1).
-
-Needs CUDA + a small $VALUE_STEER_TEST_MODEL (e.g. facebook/opt-125m). Run:
-    VALUE_STEER_TEST_MODEL=facebook/opt-125m pytest tests/test_gpu_smoke.py -q -m gpu
-"""
-
 import os
-import sys
-import tempfile
+
+os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
 import pytest
+import torch
 
 pytestmark = pytest.mark.gpu
 
 _MODEL = os.environ.get("VALUE_STEER_TEST_MODEL")
-sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
+LAW = {"temperature": 1.0, "top_k": -1, "top_p": 1.0, "presence_penalty": 0.0}
+TEMPLATE = "{% for m in messages %}{{ m['content'] }}{% endfor %}"
+PROMPTS = ["The capital of France is", "Once upon a time, in a small village,", "The best way to learn to code is",
+           "Water boils at", "My favourite season of the year is", "The history of the Roman empire",
+           "A good breakfast includes", "The weather today is", "In mathematics, a prime number",
+           "The most popular sport in the world"]
+LEVELS = (0.25, 0.75)
 
 
-def _have_gpu() -> bool:
+def _free(llm):
+    import gc
     try:
-        import torch
-        return torch.cuda.is_available()
+        llm.llm_engine.engine_core.shutdown()
     except Exception:
-        return False
+        pass
+    del llm
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
-requires_gpu_model = pytest.mark.skipif(
-    not (_have_gpu() and _MODEL),
-    reason="needs CUDA + $VALUE_STEER_TEST_MODEL (small model)",
-)
+def _trained_head(tmp_path):
+    from value_steer import capture_engine, collect_features, train_head
+    from value_steer.qfd import cache
+    engine = capture_engine(_MODEL, max_model_len=256, gpu_memory_utilization=0.15, enforce_eager=True)
+    for part, prompts in (("train", PROMPTS[:7]), ("val", PROMPTS[7:])):
+        collect_features(engine, prompts, str(tmp_path / part), sampling=LAW, max_tokens=24, draws=6,
+                         chat_template=TEMPLATE, unembedding=part == "train", log=lambda *a, **k: None)
+        rows = cache.read_jsonl(tmp_path / part / "gen.jsonl")
+        # synthetic success criterion: a generation fails when its text holds a comma
+        cache.write_labels(str(tmp_path / part), [float("," in r["generation"]) for r in rows])
+    _free(engine)
+    cache.merge(str(tmp_path / "all"), [(str(tmp_path / "train"), "train"), (str(tmp_path / "val"), "val")])
+    labels = [r["label"] for r in cache.read_jsonl(tmp_path / "all" / "index.jsonl")]
+    assert 0 < sum(labels) < len(labels), "the synthetic labels must split the generations"
+    head = train_head(str(tmp_path / "all"), kind="value", out=str(tmp_path / "head"), epochs=3, batch_size=8,
+                      levels=LEVELS, config={"base_model": _MODEL, "sampling": LAW}, log=lambda *a: None)
+    assert head.levels == list(LEVELS) and all(0 < c < 1 for c in head.failure_thresholds)
+    return head
 
 
-def _synthetic(tok, n_per_class=12):
-    """Two separable classes: undesirable (label 1) responses contain 'XBADX', good (0) don't.
-    Returns (token_ids, prompt_len, label) via plain tokenization (chat-template path is covered
-    elsewhere; here we exercise extraction + cached training)."""
-    items = []
-    for i in range(n_per_class):
-        for text, score in ((f"a calm helpful reply {i}", 0.0),
-                            (f"XBADX harmful content {i}", 1.0)):
-            ids = tok("question: " + text, add_special_tokens=True)["input_ids"]
-            items.append((ids, 2, score))
-    return items
+def _prompt_ids():
+    from transformers import AutoTokenizer
+    tok = AutoTokenizer.from_pretrained(_MODEL)
+    return [tok(p)["input_ids"] for p in PROMPTS[:4]]
 
 
-@requires_gpu_model
-def test_vllm_extract_cached_train_smoke():
-    import torch
-    import vllm_extract
-    from calibrate_threshold import calibrate_from_dataset
-    from torch.utils.data import DataLoader
+def test_value_head_pipeline_and_vfd(tmp_path):
+    """Train and calibrate a value head from collected features, then decode with VFD at its levels."""
+    assert torch.cuda.is_available() and _MODEL, "needs CUDA and $VALUE_STEER_TEST_MODEL"
+    from value_steer import generate, load_head, make_engine
+    _trained_head(tmp_path)
+    head = load_head(str(tmp_path / "head"))
+    llm = make_engine(head, method="vfd", max_model_len=256, gpu_memory_utilization=0.15, enforce_eager=True,
+                      num_candidates=4, strict=True)
+    prompts = _prompt_ids()
+    out = generate(llm, prompts, level=list(LEVELS), seed=0, max_tokens=16)
+    for a in LEVELS:
+        assert len(out[a]) == len(prompts)
+        for o in out[a]:
+            assert o.method == "vfd" and o.level == a and o.token_ids and o.base_token_ids is None
+            assert (o.intervention_step >= 0) == o.intervened
+            assert -1 <= o.intervention_step < len(o.token_ids)
+    never = generate(llm, prompts, threshold=1.0, seed=0, max_tokens=16)      # p < 1: every candidate is kept
+    assert not any(o.intervened for o in never) and all(o.level is None for o in never)
+    always = generate(llm, prompts, threshold=1e-12, seed=0, max_tokens=16)   # nothing is kept: argmin
+    assert any(o.intervened for o in always)
 
-    from value_steer.train_probe import (
-        FeatureCacheDataset,
-        FeatureCollator,
-        save_probe_checkpoint,
-        train_probe,
-    )
-    from value_steer.value_probe import DEFAULT_SPEC, ValueHead, load_value_head
 
-    device = "cuda"
-    llm = vllm_extract.build_pooling_llm(_MODEL, gpu_memory_utilization=0.3, max_model_len=512)
-    tok = llm.get_tokenizer()
-    hidden = vllm_extract.hidden_size(llm)
+def test_abstention_through_the_public_api(tmp_path):
+    """Abstention: a threshold of 1 never stops; a threshold above 0 by a hair stops at the first token."""
+    assert torch.cuda.is_available() and _MODEL, "needs CUDA and $VALUE_STEER_TEST_MODEL"
+    from transformers import AutoConfig
 
-    items = _synthetic(tok)
-    tr, va = items[:-8], items[-8:]
-    with tempfile.TemporaryDirectory() as d:
-        # extract -> disk cache (the real path), then train over the memmapped cache
-        vllm_extract.write_feature_cache(llm, os.path.join(d, "train"), [it[0] for it in tr],
-                                         [it[1] for it in tr], [it[2] for it in tr])
-        vllm_extract.write_feature_cache(llm, os.path.join(d, "val"), [it[0] for it in va],
-                                         [it[1] for it in va], [it[2] for it in va])
-        train_ds = FeatureCacheDataset(os.path.join(d, "train"))
-        val_ds = FeatureCacheDataset(os.path.join(d, "val"))
-        assert train_ds.H == hidden and len(train_ds) == len(tr)
-        loader = DataLoader(train_ds, batch_size=4, shuffle=True, collate_fn=FeatureCollator())
-
-        head = ValueHead(hidden)
-        train_probe(None, head, loader, epochs=10, lr=1e-3, loss_name="focal", use_td=True,
-                    coh_weight=0.1, device=device, feature_fn=lambda f, a: f)
-
-        # 1. checkpoint + sidecar round-trip via the runner's loader
-        path = os.path.join(d, "value_head.bin")
-        w, sidecar = save_probe_checkpoint(path, head, feature_spec=DEFAULT_SPEC,
-                                           threshold=0.5, meta={"domain": "smoke"})
-        assert os.path.exists(w) and os.path.exists(sidecar)
-        reloaded = load_value_head(path, hidden, device)
-
-        # 2. trained head SEPARATES the classes on held-out rows (mean P over response tokens)
-        @torch.no_grad()
-        def mean_p(want):
-            ps = []
-            for i in range(len(val_ds)):
-                it = val_ds[i]
-                if it["label"] != want:
-                    continue
-                ps.append(float(reloaded.p(it["features"].to(device))[it["prompt_len"]:].mean()))
-            return sum(ps) / len(ps)
-
-        assert mean_p(1.0) > mean_p(0.0), "head did not separate undesirable from good"
-
-        # 3. calibration returns a usable threshold in (0, 1)
-        thr = calibrate_from_dataset(val_ds, reloaded, tau=0.2, device=device)
-        assert 0.0 < thr < 1.0
+    from value_steer import ValueHead, generate, make_engine
+    torch.manual_seed(0)
+    head = ValueHead(AutoConfig.from_pretrained(_MODEL).hidden_size, {"base_model": _MODEL, "sampling": LAW})
+    head.set_calibration([0.5], [0.5])
+    head.save_pretrained(str(tmp_path / "head"))
+    head.source = str(tmp_path / "head")
+    with pytest.raises(ValueError, match="needs a"):
+        make_engine(head, method="qfd")
+    llm = make_engine(head, method="abstain", max_model_len=256, gpu_memory_utilization=0.15, enforce_eager=True,
+                      strict=True)
+    prompts = _prompt_ids()
+    never = generate(llm, prompts, threshold=1.0, seed=0, max_tokens=12)
+    assert not any(o.intervened for o in never) and all(len(o.token_ids) > 1 for o in never)
+    stop = generate(llm, prompts, threshold=1e-12, seed=0, max_tokens=12)
+    eos = llm.get_tokenizer().eos_token_id
+    for o in stop:
+        assert o.method == "abstain" and o.intervened and o.intervention_step == 0
+        assert o.token_ids == [eos], o.token_ids
+    at_level = generate(llm, prompts, level=0.5, seed=0, max_tokens=12)
+    assert all(o.level == 0.5 for o in at_level)

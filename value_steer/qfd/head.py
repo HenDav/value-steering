@@ -24,11 +24,14 @@ from . import hub
 class QHead(nn.Module):
     """M [H, H] (float32, no bias), stored as `net[0].weight` (state-dict key "0.weight" of `net`)."""
 
+    kind = "q"
+
     def __init__(self, hidden_size: int, config: dict | None = None):
         super().__init__()
         self.net = nn.Sequential(nn.Linear(hidden_size, hidden_size, bias=False)).to(torch.float32)
         nn.init.zeros_(self.net[0].weight)
-        self.config = {"qfd_head_version": hub.FORMAT_VERSION, "levels": [], "failure_thresholds": [],
+        self.config = {"qfd_head_version": hub.FORMAT_VERSION, "kind": self.kind, "levels": [],
+                       "failure_thresholds": [],
                        **copy.deepcopy(config or {}), "hidden_size": int(hidden_size)}
         # where the head was read from (an engine's workers load it from there)
         self.source: str | None = None

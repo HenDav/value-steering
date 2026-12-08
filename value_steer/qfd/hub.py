@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Files of a QFD head in the Hugging Face layout (a model repository, or a local directory with the same two
-files; see docs/qfd_hub_format.md):
+files; see docs/head_format.md):
 
     model.safetensors   one tensor "weight": float32 [H, H], the matrix M
     config.json         {"qfd_head_version": 1, "base_model", "base_model_revision", "hidden_size",

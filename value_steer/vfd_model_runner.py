@@ -140,13 +140,14 @@ forward_context.slot_mapping[layer_name], NOT from attn_metadata -- so _candidat
 MUST pass slot_mapping= to set_forward_context (see there), else candidate KV lands in a
 stale slot and the hidden silently diverges from base.
 
-Config: vllm_config.additional_config["vfd"]; per-request threshold via extra_args.
-Spec decode must be OFF.
+Config: vllm_config.additional_config = {"method": "vfd", "head": <value head>, "level" or "threshold",
+"num_candidates", "args_fallback", "prob_weight", "single_stream", "scratch_max_seqs", "strict"}; per
+request, SamplingParams.extra_args "level" or "threshold" (value_steer.levels). Spec decode must be OFF.
+`interventions()` returns, per request, the generated-token index of the first step at which VFD committed
+a candidate other than the natural sample (the first candidate).
 """
 
 from __future__ import annotations
-
-import os
 
 import numpy as np
 import torch
@@ -154,24 +155,23 @@ import torch.nn.functional as F
 from vllm.config import VllmConfig
 from vllm.v1.worker.gpu_model_runner import GPUModelRunner
 
+from .heads import ValueHead
+from .levels import engine_threshold, request_threshold
 from .scratch_alloc import ScratchAllocator, candidate_block_layout
 from .steering_ops import select_vfd
-
-# Shared scalar head + feature contract (same module abstention uses).
-from .value_probe import ValueHead, load_value_head, request_threshold
 
 
 class VFDModelRunner(GPUModelRunner):
     def __init__(self, vllm_config: VllmConfig, device: torch.device):
         super().__init__(vllm_config, device)
 
-        cfg = (vllm_config.additional_config or {}).get("vfd", {})
-        self.vfd_enabled: bool = bool(cfg.get("enabled", True))
+        cfg = vllm_config.additional_config or {}
+        self.vfd_enabled: bool = True
         self.K: int = int(cfg.get("num_candidates", 8))
-        # Threshold: explicit cfg > the calibrated value in the checkpoint's .meta.json
-        # sidecar (so a calibrated head drops in without re-passing the number) > 0.5.
-        from .train_probe import resolve_threshold
-        self.default_thr: float = resolve_threshold(cfg, default=0.5)
+        self.head = ValueHead.from_pretrained(cfg["head"])
+        self.default_thr = engine_threshold(cfg, self.head)
+        self._thr: dict[str, float] = {}
+        self._intervened: dict[str, int] = {}   # request id -> first generated-token index VFD changed
         self.args_fallback: bool = bool(cfg.get("args_fallback", False))
         self.prob_weight: float = float(cfg.get("prob_weight", 1.0))
         self.strict: bool = bool(cfg.get("strict", False))   # CI: re-raise, don't swallow
@@ -225,11 +225,9 @@ class VFDModelRunner(GPUModelRunner):
         # single_stream now only sizes the scratch reserve (K vs K*max_num_seqs).
 
         hidden = self.model_config.get_hidden_size()
-        if (p := cfg.get("value_head_path")):
-            self.value_head = load_value_head(p, hidden, device)
-        else:
-            self.value_head = ValueHead(hidden).to(device)
-        self.value_head.eval()
+        if self.head.hidden_size != hidden:
+            raise ValueError(f"head hidden size {self.head.hidden_size} != model hidden size {hidden}")
+        self.value_head = self.head.to(device)
 
         # Per req_id: the [K] candidate token ids to forward NEXT, sampled at the
         # end of the previous step from the winner's warped LM logits; and the
@@ -280,9 +278,6 @@ class VFDModelRunner(GPUModelRunner):
         # Diagnostic: per-row count of steps with no "safe" candidate (-> argmin fallback).
         self._argmin_accum = torch.zeros((), dtype=torch.long, device=device)
         self._select_accum = 0
-        # Diagnostic (env VFD_DUMP_HIDDEN): {req_id: [(committed_token_id, hidden_fp32_cpu), ...]}
-        # Populated in _select; consumed by scripts/decode_extract.py to capture decode features.
-        self._dump_hidden = {} if os.environ.get("VFD_DUMP_HIDDEN") else None
 
 
         # CUDA-graph capture of the per-layer KV surgery (copy + commit). Those loops are
@@ -980,18 +975,16 @@ class VFDModelRunner(GPUModelRunner):
         # int(pending_tok[r][col]) host syncs. winner_hidden stays on device (no sync).
         R_ = len(active_req_ids)
         pend = torch.stack([self._pending_tok[r] for r in active_req_ids])      # [R, K]
-        wtok = pend.gather(1, winner_col.view(-1, 1)).squeeze(1).tolist()       # [R] py ints (1 D2H)
+        both = torch.stack([pend.gather(1, winner_col.view(-1, 1)).squeeze(1), pend[:, 0]]).tolist()
+        wtok, natural = both                                                     # [R] py ints (1 D2H)
+        # the first step at which VFD committed a token other than the natural sample (candidate 0)
+        for i, r in enumerate(active_req_ids):
+            if wtok[i] != natural[i] and r not in self._intervened:
+                idx = self.input_batch.req_id_to_index[r]
+                self._intervened[r] = self._next_pos[r] - int(self.input_batch.num_prompt_tokens[idx])
         wh = h_cand[torch.arange(R_, device=h_cand.device), winner_col]         # [R, H] device gather
         winners = {r: wtok[i] for i, r in enumerate(active_req_ids)}
         winner_hidden = {r: wh[i] for i, r in enumerate(active_req_ids)}
-
-        # DIAGNOSTIC (off unless VFD_DUMP_HIDDEN set): record the EXACT post-norm hidden the value
-        # head was scored on for each committed token, so decode-matched training features can be
-        # captured (scripts/decode_extract.py) -- the tensor the head is scored on at inference.
-        if self._dump_hidden is not None:
-            for i, r in enumerate(active_req_ids):
-                self._dump_hidden.setdefault(r, []).append(
-                    (int(wtok[i]), wh[i].detach().to(torch.float32).cpu()))
 
         # Commit the winner's KV into each request's real tail slot (pure in-cache copy,
         # NO second forward). Load-bearing for the single-forward scheme: without it the
@@ -1006,9 +999,17 @@ class VFDModelRunner(GPUModelRunner):
 
     # -------------------------------------------------------------- #
     def _threshold(self, req_id: str) -> float:
-        return request_threshold(
-            self.requests[req_id].sampling_params, "vfd_threshold", self.default_thr
-        )
+        t = self._thr.get(req_id)
+        if t is None:
+            sp = self.requests[req_id].sampling_params
+            t = self._thr[req_id] = request_threshold(getattr(sp, "extra_args", None), self.head,
+                                                      self.default_thr)
+        return t
+
+    def interventions(self) -> dict:
+        """{request id: generated-token index of the first step VFD changed} since the last call; clears it."""
+        out, self._intervened, self._thr = self._intervened, {}, {}
+        return out
 
     # ============================================================== #
     # Seam B (VALIDATED on A100): commit winner K/V WITHOUT a model   #
@@ -1165,10 +1166,6 @@ class VFDModelRunner(GPUModelRunner):
 
 
 # ---------------------------------------------------------------------------
-# Wiring: VFD replaces the decode forward, so point the worker's runner class at
-# VFDModelRunner before the worker builds it (plugin/--worker-cls/patch). Launch:
-#   vllm serve <model> --additional-config '{"vfd": {
-#       "enabled": true, "num_candidates": 8, "threshold": 0.5,
-#       "args_fallback": false, "prob_weight": 1.0,
-#       "value_head_path": "/path/to/value_head.pt"}}'
-#   (no --speculative_config)
+# Wiring: value_steer.worker.ValueSteerWorker installs this runner for method "vfd"
+# (value_steer.make_engine, or vllm serve --worker-cls value_steer.worker.ValueSteerWorker;
+# no --speculative_config).

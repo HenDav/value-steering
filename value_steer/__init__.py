@@ -1,27 +1,33 @@
 # SPDX-License-Identifier: Apache-2.0
 """value_steer: inference-time value steering for vLLM.
 
-The recommended method is Q-Filtered Decoding, in `value_steer.qfd` (its own head, sampler, training and
-calibration; vLLM is imported only when an engine is built):
-    from value_steer.qfd import QHead, make_engine, generate
+Three decode-time methods, each named explicitly by the caller and each using its own kind of head:
 
-Two earlier decode-time interventions share one value probe and feature contract:
-  * dynamic abstention (Paper 1) -- gate to EOS when the value is low
-  * value-filtered decoding (Paper 2) -- filter K candidates by a safety value
+    "qfd"      Q-filtered decoding (a "q" head)
+    "abstain"  dynamic abstention (a "value" head)
+    "vfd"      value-filtered decoding (a "value" head)
 
-This top-level package imports only the vLLM-FREE modules (the value head, the pure
-decode ops, calibration), so `import value_steer` works without vLLM installed --
-useful for training/calibration boxes. The runners and the --worker-cls entry point
-import vLLM and live in their own modules; import them explicitly where needed:
-    from value_steer.worker import ValueSteerWorker
+    from value_steer import load_head, make_engine, generate
+    head = load_head("<Hub id or directory>")
+    llm = make_engine(head, method="qfd")
+    outs = generate(llm, prompts, level=0.45, seed=0)
+
+Training: capture_engine + collect_features (rollouts with hidden states) -> train_head(cache, kind=...) ->
+calibrate(head, cache, levels). `import value_steer` does not import vLLM; make_engine, capture_engine and
+the worker (value_steer.worker.ValueSteerWorker, for vllm serve) do.
 """
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 from . import calibration, steering_ops, verifiers
-from .value_probe import DEFAULT_SPEC, FeatureSpec, ValueHead, load_value_head, request_threshold
+from .engine import Generation, generate, make_engine
+from .heads import ValueHead, load_head
+from .qfd.features import capture_engine, collect_features
+from .qfd.head import QHead
+from .training import calibrate, train_head
 
 __all__ = [
-    "ValueHead", "FeatureSpec", "DEFAULT_SPEC", "load_value_head", "request_threshold",
-    "steering_ops", "calibration", "verifiers", "__version__",
+    "load_head", "make_engine", "generate", "Generation", "QHead", "ValueHead",
+    "capture_engine", "collect_features", "train_head", "calibrate",
+    "calibration", "steering_ops", "verifiers", "__version__",
 ]

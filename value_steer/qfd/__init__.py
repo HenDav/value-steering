@@ -9,15 +9,11 @@ the highest estimate). One matrix M [H, H] on the final hidden state is the whol
 model's weights are untouched. The threshold is set by a level alpha: the fraction of the base model's
 successful validation generations QFD may fail to retain.
 
-Use:
-    QHead.from_pretrained(repo_or_path)          a trained head (value_steer.qfd.hub for the format)
-    make_engine(model, head, levels=..., law=...) a vLLM engine with QFD's sampler
-    generate(engine, prompts, level=alpha, seed=...)
-Train a head:
-    capture_engine + collect_features             rollouts with hidden states (a feature cache)
-    cache.write_labels, cache.merge               your success labels; train / val split
-    train_q_head(cache_dir, ...)                  training + calibration
-    calibrate(head, validation_cache, levels)     recalibration
+The public interface is the package's: value_steer.load_head, make_engine(head, method="qfd"), generate,
+train_head(cache, kind="q") and calibrate. This subpackage is QFD's implementation: the head and its files
+(head, hub), the coupled sampler and runner (coupled, ops, runner, worker; serve for vllm serve), the engine
+(engine.make_engine(model, head, ...), engine.generate), feature capture (features, cache), training (train)
+and calibration (calibration). The runner and worker are open to subclassing (value_steer.qfd.runner).
 
 This package imports vLLM only inside the functions that build or drive an engine, so heads can be loaded,
 trained and calibrated without it.

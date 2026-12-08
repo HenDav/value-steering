@@ -3,8 +3,6 @@
 CPU unit tests for the value-steering plugin's pure logic.
 
 These cover the decision logic that does NOT need a GPU, a model, or even vLLM:
-  * value_probe.ValueHead   -- save/load roundtrip, fp32 contract
-  * value_probe.request_threshold
   * steering_ops.warp_logits     (temperature + nucleus)
   * steering_ops.select_vfd       (first-safe / argmin / ARGS)
   * steering_ops.force_eos_rows   (EOS-forcing math + NaN-safety)
@@ -16,68 +14,10 @@ caught here; a bump that breaks a contract is caught there.
 """
 
 import math
-from types import SimpleNamespace
 
 import torch
 
 from value_steer.steering_ops import force_eos_rows, select_vfd, warp_logits
-from value_steer.value_probe import FeatureSpec, ValueHead, load_value_head, request_threshold
-
-
-# --------------------------------------------------------------------------- #
-# value_probe.ValueHead                                                       #
-# --------------------------------------------------------------------------- #
-def test_value_head_roundtrip(tmp_path):
-    torch.manual_seed(0)
-    H = 32
-    head = ValueHead(H)
-    for p in head.parameters():           # randomize so defaults don't hide bugs
-        torch.nn.init.normal_(p)
-    path = tmp_path / "vhead.pt"
-    torch.save(head.net.state_dict(), path)
-
-    loaded = load_value_head(str(path), H, device="cpu")
-    x = torch.randn(5, H)
-    assert torch.allclose(head.p(x), loaded.p(x), atol=1e-6)
-
-
-def test_value_head_is_fp32_and_probability():
-    H = 16
-    head = ValueHead(H)
-    assert all(p.dtype == torch.float32 for p in head.parameters())
-    # bf16 input must be accepted (cast to fp32 internally) and yield valid probs
-    out = head.p(torch.randn(4, H, dtype=torch.bfloat16))
-    assert out.dtype == torch.float32
-    assert out.shape == (4,)
-    assert torch.all((out > 0) & (out < 1))
-
-
-def test_value_head_load_arch_mismatch_raises(tmp_path):
-    # A checkpoint from a different architecture must fail loudly (strict load).
-    path = tmp_path / "wrong.pt"
-    torch.save({"0.weight": torch.randn(3, 3)}, path)
-    try:
-        load_value_head(str(path), 16, device="cpu")
-        assert False, "expected a load error on architecture mismatch"
-    except Exception:
-        pass
-
-
-
-# --------------------------------------------------------------------------- #
-# value_probe.request_threshold                                               #
-# --------------------------------------------------------------------------- #
-def test_request_threshold_paths():
-    sp = SimpleNamespace(extra_args={"abstain_threshold": 0.3})
-    assert request_threshold(sp, "abstain_threshold", 0.5) == 0.3      # present
-    assert request_threshold(sp, "missing", 0.5) == 0.5               # absent key
-    assert request_threshold(SimpleNamespace(extra_args=None), "k", 0.5) == 0.5
-    assert request_threshold(None, "k", 0.5) == 0.5                   # no sampling params
-
-
-def test_feature_spec_defaults():
-    s = FeatureSpec()
-    assert (s.layer, s.norm, s.pooling, s.dtype) == ("final", "post", "none", "fp32")
 
 
 # --------------------------------------------------------------------------- #

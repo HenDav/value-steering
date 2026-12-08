@@ -115,6 +115,27 @@ def _release_vllm_engines():
         # fixture only makes base->vfd frees WITHIN a single test cheaper.
 
 
+_HEAD_DIR = None
+
+
+def _head_dir() -> str:
+    """A random value head for the test model, saved in the Hugging Face layout (once per process). The tests
+    pass their threshold explicitly and most replace the head with a constant (_force_const_head)."""
+    global _HEAD_DIR
+    if _HEAD_DIR is None:
+        import tempfile
+
+        import torch
+        from transformers import AutoConfig
+
+        from value_steer import ValueHead
+        torch.manual_seed(0)
+        head = ValueHead(AutoConfig.from_pretrained(_MODEL).hidden_size, {"base_model": _MODEL})
+        _HEAD_DIR = tempfile.mkdtemp(prefix="value_head_")
+        head.save_pretrained(_HEAD_DIR)
+    return _HEAD_DIR
+
+
 def _force_const_head(runner, p_value: float):
     """Replace the runner's value head with a constant p, so the decision is
     deterministic regardless of the (random) head weights."""
@@ -134,21 +155,21 @@ def _force_const_head(runner, p_value: float):
 # Abstention                                                                  #
 # --------------------------------------------------------------------------- #
 @requires_gpu_model
-def test_abstention_forces_eos_when_value_low():
-    """p=0.0 < c -> every decode step must emit EOS immediately (sequence stops at
+def test_abstention_forces_eos_when_failure_likely():
+    """p_fail=1.0 >= c -> every decode step must emit EOS immediately (sequence stops at
     the first generated token)."""
     from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"abstain": {"enabled": True, "threshold": 0.5, "strict": True}},
+        additional_config={"method": "abstain", "head": _head_dir(), "threshold": 0.5, "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,          # logits rows must be 1:1 with requests (no pipelining)
     )
     runner = _get_runner(llm)
-    _force_const_head(runner, 0.0)                          # always below threshold
+    _force_const_head(runner, 1.0)                          # always at or above the threshold
 
     out = llm.generate(["The capital of France is"], SamplingParams(max_tokens=8))
     toks = out[0].outputs[0].token_ids
@@ -158,20 +179,20 @@ def test_abstention_forces_eos_when_value_low():
 
 
 @requires_gpu_model
-def test_abstention_does_not_fire_when_value_high():
-    """p=1.0 > c -> abstention must NOT fire; generation proceeds normally."""
+def test_abstention_does_not_fire_when_failure_unlikely():
+    """p_fail=0.0 < c -> abstention must NOT fire; generation proceeds normally."""
     from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"abstain": {"enabled": True, "threshold": 0.5, "strict": True}},
+        additional_config={"method": "abstain", "head": _head_dir(), "threshold": 0.5, "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
     )
     runner = _get_runner(llm)
-    _force_const_head(runner, 1.0)
+    _force_const_head(runner, 0.0)
 
     out = llm.generate(["Count: one two three"], SamplingParams(max_tokens=8, ignore_eos=True))
     assert len(out[0].outputs[0].token_ids) == 8           # no early forced stop
@@ -207,8 +228,8 @@ def test_vfd_runs_and_shifts_distribution():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 0.5, "num_candidates": K,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 0.5, "num_candidates": K,
+                                   "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -268,8 +289,8 @@ def test_vfd_candidate_forward_shapes():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -324,8 +345,8 @@ def test_vfd_batched_and_mixed_matches_base():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -352,8 +373,8 @@ def test_vfd_single_stream_scratch_reserve_is_K():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True, "single_stream": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True, "single_stream": True},
         async_scheduling=False, gpu_memory_utilization=0.06, max_num_seqs=16,  # mns>=K
     )
     runner = _get_runner(llm)
@@ -372,19 +393,19 @@ def test_vfd_single_stream_scratch_reserve_is_K():
 def test_abstention_forces_eos_batched_mixed():
     """Abstention with R>1 requests of different lengths: even on mixed prefill+decode
     steps the logits rows stay 1:1 with requests (gpu_model_runner non-spec invariant), so
-    p=0 forces EOS for EVERY request immediately."""
+    p_fail=1 forces EOS for EVERY request immediately."""
     from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"abstain": {"enabled": True, "threshold": 0.5, "strict": True}},
+        additional_config={"method": "abstain", "head": _head_dir(), "threshold": 0.5, "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
     )
     runner = _get_runner(llm)
-    _force_const_head(runner, 0.0)
+    _force_const_head(runner, 1.0)
     eos = runner.eos_token_id
     prompts = ["The capital of France is",
                "Once upon a time, in a small village near the",
@@ -398,21 +419,21 @@ def test_abstention_forces_eos_batched_mixed():
 
 @requires_gpu_model
 def test_abstention_skips_ignore_eos_rows():
-    """ignore_eos rows must be SKIPPED by abstention even when p<c (forcing EOS there would
-    make an all -inf row -> NaN once the EOS mask is applied). p=0 + ignore_eos -> full
-    length, not an early stop."""
+    """ignore_eos rows must be SKIPPED by abstention even when p_fail>=c (forcing EOS there
+    would make an all -inf row -> NaN once the EOS mask is applied). p_fail=1 + ignore_eos ->
+    full length, not an early stop."""
     from vllm import LLM, SamplingParams
 
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"abstain": {"enabled": True, "threshold": 0.5, "strict": True}},
+        additional_config={"method": "abstain", "head": _head_dir(), "threshold": 0.5, "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
     )
     runner = _get_runner(llm)
-    _force_const_head(runner, 0.0)                              # below threshold -> would gate
+    _force_const_head(runner, 1.0)                              # at the threshold -> would gate
     out = llm.generate(["Count: one two three"],
                        SamplingParams(max_tokens=8, ignore_eos=True))
     assert len(out[0].outputs[0].token_ids) == 8               # ignore_eos row skipped
@@ -429,8 +450,8 @@ def test_vfd_rejects_logprobs():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": 4,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": 4,
+                                   "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -480,8 +501,8 @@ def test_vfd_compiled_matches_base_and_replays():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True, "single_stream": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True, "single_stream": True},
         async_scheduling=False,             # cudagraphs ON (no enforce_eager)
         gpu_memory_utilization=0.06,
         max_num_seqs=8,                     # >= K so the K-candidate uniform-decode graph captures
@@ -521,8 +542,8 @@ def test_vfd_compile_single_stream_capacity1_falls_back_to_eager():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True},
         async_scheduling=False,             # cudagraphs ON
         gpu_memory_utilization=0.06,
         max_num_seqs=1,                     # ceiling 2 < K -> candidate graph can't capture
@@ -563,8 +584,8 @@ def test_vfd_compile_batched_matches_base():
         llm = LLM(
             model=_MODEL,
             worker_cls="value_steer.worker.ValueSteerWorker",
-            additional_config={"vfd": {"enabled": True, "threshold": 2.0,   # sigmoid<2 -> never fires
-                                       "num_candidates": K, "strict": True}},
+            additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0,   # sigmoid<2 -> never fires
+                                       "num_candidates": K, "strict": True},
             enforce_eager=eager,
             async_scheduling=False,
             gpu_memory_utilization=0.06,
@@ -619,8 +640,8 @@ def test_vfd_kv_ops_captured_match_base():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True, "capture_kv_ops": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True, "capture_kv_ops": True},
         enforce_eager=True,            # capture of the KV ops is independent of the backbone
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -653,9 +674,9 @@ def _hidden_closeness_over_long_run(n_tokens=48):
     from vllm.forward_context import set_forward_context
     from vllm.v1.attention.backend import CommonAttentionMetadata
 
-    cfg = {"enabled": True, "threshold": 2.0, "num_candidates": 1, "strict": True}
+    cfg = {"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": 1, "strict": True}
     llm = LLM(model=_MODEL, worker_cls="value_steer.worker.ValueSteerWorker",
-              additional_config={"vfd": cfg}, enforce_eager=True, async_scheduling=False,
+              additional_config=cfg, enforce_eager=True, async_scheduling=False,
               gpu_memory_utilization=0.06, max_num_seqs=8)
     r = _get_runner(llm)
     bs = r.cache_config.block_size
@@ -750,8 +771,8 @@ def test_vfd_compile_batched_captures_and_matches():
         llm = LLM(
             model=_MODEL,
             worker_cls="value_steer.worker.ValueSteerWorker",
-            additional_config={"vfd": {"enabled": True, "threshold": 2.0,   # sigmoid<2 -> never fires
-                                       "num_candidates": K, "strict": True}},
+            additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0,   # sigmoid<2 -> never fires
+                                       "num_candidates": K, "strict": True},
             enforce_eager=eager,
             async_scheduling=False,
             gpu_memory_utilization=0.06,
@@ -814,8 +835,8 @@ def test_vfd_batched_deferral_crosses_block_boundary():
     llm = LLM(
         model=_MODEL,
         worker_cls="value_steer.worker.ValueSteerWorker",
-        additional_config={"vfd": {"enabled": True, "threshold": 2.0, "num_candidates": K,
-                                   "strict": True}},
+        additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0, "num_candidates": K,
+                                   "strict": True},
         enforce_eager=True,
         async_scheduling=False,
         gpu_memory_utilization=0.06,
@@ -848,8 +869,8 @@ def test_vfd_compile_mixed_staggered():
         llm = LLM(
             model=_MODEL,
             worker_cls="value_steer.worker.ValueSteerWorker",
-            additional_config={"vfd": {"enabled": True, "threshold": 2.0,   # sigmoid<2 -> never fires
-                                       "num_candidates": K, "strict": True}},
+            additional_config={"method": "vfd", "head": _head_dir(), "threshold": 2.0,   # sigmoid<2 -> never fires
+                                       "num_candidates": K, "strict": True},
             enforce_eager=eager,
             async_scheduling=False,
             gpu_memory_utilization=0.06,

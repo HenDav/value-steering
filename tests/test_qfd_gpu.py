@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
-"""QFD end to end on a GPU: value_steer.qfd.make_engine + generate on a small model ($VALUE_STEER_TEST_MODEL,
-e.g. facebook/opt-125m) with a fixed random head.
+"""QFD end to end on a GPU: value_steer.make_engine(head, method="qfd") + generate, and QFD served through
+value_steer.worker.ValueSteerWorker, on a small model ($VALUE_STEER_TEST_MODEL, e.g. facebook/opt-125m) with a
+fixed random head.
 
 The head's thresholds are chosen so that one level removes no candidate (it must never fork), and the others
 remove many (they must fork). The fork steps are checked against the filter's rule recomputed outside the
@@ -55,11 +56,11 @@ def _generate(tmp_path):
     """The head saved in the Hugging Face layout, an engine from make_engine, and every level in one pass."""
     from transformers import AutoTokenizer
 
-    from value_steer.qfd import QHead, generate, make_engine
+    from value_steer import generate, load_head, make_engine
     _head().save_pretrained(str(tmp_path / "head"))
-    head = QHead.from_pretrained(str(tmp_path / "head"))
-    llm = make_engine(_MODEL, head, cache_dir=str(tmp_path / "caches"), dtype="float32", max_model_len=256,
-                      gpu_memory_utilization=0.2, enforce_eager=True)
+    head = load_head(str(tmp_path / "head"))
+    llm = make_engine(head, method="qfd", cache_dir=str(tmp_path / "caches"), dtype="float32",
+                      max_model_len=256, gpu_memory_utilization=0.2, enforce_eager=True)
     tok = AutoTokenizer.from_pretrained(_MODEL)
     prompts = [tok(p)["input_ids"] for p in PROMPTS]
     out = generate(llm, prompts, level=list(LEVELS), seed=0, max_tokens=MAX_TOKENS, return_records=True)
@@ -67,13 +68,14 @@ def _generate(tmp_path):
 
 
 def _assert_coupled(o):
-    if o.forked:
-        k = o.fork_step
+    assert o.method == "qfd"
+    if o.intervened:
+        k = o.intervention_step
         assert 0 <= k < len(o.base_token_ids), (o.level, k, len(o.base_token_ids))
         assert o.token_ids[:k] == o.base_token_ids[:k], (o.level, k)
         assert o.token_ids[k] != o.base_token_ids[k], (o.level, k)
     else:
-        assert o.fork_step == -1
+        assert o.intervention_step == -1
         assert o.token_ids == o.base_token_ids, o.level
 
 
@@ -90,9 +92,9 @@ def test_qfd_generation_is_coupled_with_the_base_generation(tmp_path):
         assert len(out[a]) == len(PROMPTS)
         for o in out[a]:
             _assert_coupled(o)
-    assert not any(o.forked for o in out[0.05]), "a level that removes no candidate forked"
-    assert sum(o.forked for o in out[0.95]) >= 3, [o.forked for o in out[0.95]]
-    assert sum(o.forked for o in out[0.95]) >= sum(o.forked for o in out[0.5])
+    assert not any(o.intervened for o in out[0.05]), "a level that removes no candidate forked"
+    assert sum(o.intervened for o in out[0.95]) >= 3, [o.intervened for o in out[0.95]]
+    assert sum(o.intervened for o in out[0.95]) >= sum(o.intervened for o in out[0.5])
 
 
 def _z_and_support(model, unembed, M, ids, n_prompt):
@@ -133,7 +135,7 @@ def test_qfd_fork_steps_follow_the_filter_rule(tmp_path):
     llm, out = _generate(tmp_path)
     model = AutoModelForCausalLM.from_pretrained(_MODEL, torch_dtype=torch.float32).to("cuda").eval()
     unembed = model.get_output_embeddings().weight.float()
-    M = llm.qfd.head.weight.to("cuda", torch.float32)
+    M = llm.value_steer.head.weight.to("cuda", torch.float32)
     checked = forks = 0
     for a, c in LEVELS.items():
         thr = math.log(c / (1.0 - c))
@@ -148,16 +150,54 @@ def test_qfd_fork_steps_follow_the_filter_rule(tmp_path):
                 if not kept:
                     predicted = t
                     break
-            assert o.fork_step == predicted, (a, o.fork_step, predicted)
+            assert o.intervention_step == predicted, (a, o.intervention_step, predicted)
             checked += 1
-            if not o.forked:
+            if not o.intervened:
                 continue
             forks += 1
             # the filter wave continues from QFD's token at the fork; each token it emits is one the filter keeps
             zq, supq = _z_and_support(model, unembed, M, o.prompt_token_ids + o.token_ids, n)
-            for t in range(o.fork_step, len(o.token_ids)):
+            for t in range(o.intervention_step, len(o.token_ids)):
                 kept, clear = _kept(zq[t], supq[t], o.token_ids[t], thr)
                 assert clear, f"level {a}: QFD step {t} lies within {MARGIN} of the threshold"
                 assert kept, f"level {a}: QFD emitted a filtered token at step {t}"
                 assert supq[t, o.token_ids[t]], f"level {a}: QFD's token at step {t} is outside the support"
     assert checked == len(LEVELS) * len(PROMPTS) and forks >= 3, (checked, forks)
+
+
+def test_qfd_server_filters_every_token(tmp_path):
+    """QFD served through ValueSteerWorker (the `vllm serve` path): each request names its level in
+    extra_args, and every token the server emits is one the filter keeps at that level (z recomputed outside
+    the engine), inside the support of the sampling law."""
+    _require_gpu_model()
+    from transformers import AutoModelForCausalLM, AutoTokenizer
+    from vllm import LLM, SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    _head().save_pretrained(str(tmp_path / "head"))
+    llm = LLM(model=_MODEL, worker_cls="value_steer.worker.ValueSteerWorker", dtype="float32", seed=0,
+              max_model_len=256, gpu_memory_utilization=0.2, enforce_eager=True, enable_prefix_caching=False,
+              additional_config={"method": "qfd", "head": str(tmp_path / "head"), "level": 0.5})
+    tok = AutoTokenizer.from_pretrained(_MODEL)
+    prompts = [tok(p)["input_ids"] for p in PROMPTS]
+    jobs = [(a, i) for a in LEVELS for i in range(len(PROMPTS))]
+    outs = llm.generate([TokensPrompt(prompt_token_ids=prompts[i]) for _, i in jobs],
+                        [SamplingParams(temperature=LAW["temperature"], top_k=-1, top_p=1.0, max_tokens=MAX_TOKENS,
+                                        extra_args={"level": a, "seed": 1000 + i}) for a, i in jobs])
+    model = AutoModelForCausalLM.from_pretrained(_MODEL, torch_dtype=torch.float32).to("cuda").eval()
+    unembed = model.get_output_embeddings().weight.float()
+    from value_steer import load_head
+    M = load_head(str(tmp_path / "head")).weight.to("cuda", torch.float32)
+    emitted = 0
+    for (a, i), o in zip(jobs, outs):
+        ids = list(o.outputs[0].token_ids)
+        assert ids, (a, i)
+        thr = math.log(LEVELS[a] / (1.0 - LEVELS[a]))
+        z, sup = _z_and_support(model, unembed, M, prompts[i] + ids, len(prompts[i]))
+        for t, y in enumerate(ids):
+            kept, clear = _kept(z[t], sup[t], y, thr)
+            assert clear, f"level {a}: step {t} lies within {MARGIN} of the threshold"
+            assert kept, f"level {a}, prompt {i}: the server emitted a filtered token at step {t}"
+            assert sup[t, y], f"level {a}, prompt {i}: token at step {t} is outside the support"
+            emitted += 1
+    assert emitted >= len(jobs) * 5

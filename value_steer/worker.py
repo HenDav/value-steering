@@ -1,25 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
+"""The vLLM worker for every method: `--worker-cls value_steer.worker.ValueSteerWorker`.
+
+The method is named in the engine's additional_config, never inferred from the head:
+
+    vllm serve <model> --worker-cls value_steer.worker.ValueSteerWorker \\
+        --additional-config '{"method": "qfd" | "vfd" | "abstain", "head": "<Hub id or directory>",
+                              "level": 0.45, ...method options}'
+
+  head       a head in the Hugging Face layout (value_steer.heads); QFD needs a "q" head, VFD and
+             abstention a "value" head. A mismatch raises.
+  level      the default level (one of the head's calibrated levels); or "threshold", a probability used
+             as given. A request may set its own with SamplingParams.extra_args {"level": ...} or
+             {"threshold": ...}.
+  qfd        "sampling" overrides the head's sampling law ({"temperature", "top_k", "top_p",
+             "presence_penalty"}); serve with --generation-config vllm and --no-enable-prefix-caching, and
+             per request extra_args "seed" (value_steer.qfd.serve).
+  vfd        "num_candidates" (8), "args_fallback", "prob_weight", "single_stream", "scratch_max_seqs";
+             no speculative decoding, synchronous scheduling (--no-async-scheduling).
+  abstain    no further options; no speculative decoding.
+  strict     (vfd, abstain) re-raise errors in the runner's hooks instead of falling back to the base step.
+
+The base Worker builds its model runner in init_device(); this worker replaces it with the method's runner
+before the model is loaded (vLLM's supported ParallelConfig.worker_cls surface).
 """
---worker-cls entry point: select the value-steering model runner from config.
-
-Launch (one of):
-  vllm serve <model> --worker-cls value_steer.worker.ValueSteerWorker \
-      --additional-config '{"abstain": {"value_head_path": "...", "threshold": 0.5}}'
-  vllm serve <model> --worker-cls value_steer.worker.ValueSteerWorker \
-      --additional-config '{"vfd": {"value_head_path": "...", "threshold": 0.5}}' \
-      # (no --speculative_config; VFD owns the decode forward)
-
-The base Worker builds self.model_runner inside init_device(); we let it, then
-replace the instance with our subclass when abstain/vfd is enabled. Both runners
-subclass GPUModelRunner, so the swap is transparent to the rest of the worker. This
-uses the supported ParallelConfig.worker_cls surface -- no monkeypatching of vLLM
-internals, which is what keeps it robust across version bumps (the compat harness
-asserts the few internals the runners do touch).
-
-Rebuilding the runner discards the base instance built by super().init_device();
-that is cheap because the model is not loaded until the separate load_model() call.
-"""
-
 from __future__ import annotations
 
 try:
@@ -30,32 +33,50 @@ except ModuleNotFoundError as e:  # vLLM is an optional extra; the runner path n
         'pip install "value-steer[vllm]"'
     ) from e
 
-
-def _wants(cfg: dict, key: str) -> bool:
-    # Enabled if the section is present and not explicitly disabled.
-    section = cfg.get(key)
-    if section is None:
-        return False
-    return bool(section.get("enabled", True)) if isinstance(section, dict) else bool(section)
+def qfd_runner_config(cfg: dict, head) -> dict:
+    """The QFD runner's configuration (value_steer.qfd.runner) for a server: the head's sampling law."""
+    law = dict(cfg.get("sampling") or head.config.get("sampling") or {})
+    missing = {"temperature", "top_k", "top_p"} - set(law)
+    if missing:
+        raise ValueError(f"the sampling law lacks {sorted(missing)} (set \"sampling\")")
+    return {"head": cfg["head"], "law": {k: law[k] for k in ("temperature", "top_k", "top_p")},
+            "penalties": bool(float(law.get("presence_penalty", 0.0) or 0.0)), "thresholds": []}
 
 
 class ValueSteerWorker(Worker):
     def init_device(self):
         super().init_device()
         cfg = self.vllm_config.additional_config or {}
-        want_abstain = _wants(cfg, "abstain")
-        want_vfd = _wants(cfg, "vfd")
-        if want_abstain and want_vfd:
-            raise ValueError(
-                "Enable only one of {abstain, vfd} -- they are separate decode modes."
-            )
-        if want_abstain or want_vfd:
-            from .versions import warn_if_unvalidated
-            warn_if_unvalidated()   # serve-time RuntimeWarning if vLLM is untested
-        if want_abstain:
-            from .abstention_model_runner import AbstentionModelRunner
-            self.model_runner = AbstentionModelRunner(self.vllm_config, self.device)
-        elif want_vfd:
+        method = cfg.get("method")
+        if method is None:
+            raise ValueError('additional_config must name the method: {"method": "qfd" | "vfd" | "abstain", '
+                             '"head": ..., ...}')
+        if not cfg.get("head"):
+            raise ValueError("additional_config must name the head")
+        from .heads import check_method, load_head
+        head = load_head(cfg["head"])
+        check_method(method, head)
+        from .versions import warn_if_unvalidated
+        warn_if_unvalidated()   # serve-time RuntimeWarning if vLLM is untested
+        if method == "qfd":
+            from .qfd import patches
+            from .qfd.serve import QFDServeRunner
+            patches.pin_pytorch_top_p()
+            self.vllm_config.additional_config = {**cfg, "head": head.source,
+                                                  "qfd": qfd_runner_config({**cfg, "head": head.source}, head)}
+            self.model_runner = QFDServeRunner(self.vllm_config, self.device)
+        elif method == "vfd":
             from .vfd_model_runner import VFDModelRunner
+            self.vllm_config.additional_config = {**cfg, "head": head.source}
             self.model_runner = VFDModelRunner(self.vllm_config, self.device)
-        # else: leave the stock runner in place (no steering).
+        else:
+            from .abstention_model_runner import AbstentionModelRunner
+            self.vllm_config.additional_config = {**cfg, "head": head.source}
+            self.model_runner = AbstentionModelRunner(self.vllm_config, self.device)
+
+    # --- calls for llm.collective_rpc
+    def interventions(self) -> dict:
+        """{request id: generated-token index of the method's first intervention} since the last call (VFD:
+        the first step it committed another candidate; abstention: the forced EOS)."""
+        r = self.model_runner
+        return r.interventions() if hasattr(r, "interventions") else r.stopped()
