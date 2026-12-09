@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-blue.svg)](LICENSE)
 
 Inference-time value steering for [vLLM](https://github.com/vllm-project/vllm): three decode-time
-methods, each from a paper, that use a learned value head to steer a model's generations toward a
+methods, each from a paper, that use a learned head to steer a model's generations toward a
 success criterion (a safe response, a faithful answer, a correct solution).
 
 - **[Q-Filtered Decoding (QFD)](#q-filtered-decoding)** removes the candidate tokens whose estimated
@@ -64,7 +64,7 @@ without it.
 *Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths.* Hen Davidov\*, Bat-Sheva
 Einbinder\*, Yarin Gal, Yaniv Romano, Yee Whye Teh, Patrick Rebeschini. Preprint, 2026.
 [arXiv:2612.11172](https://arxiv.org/abs/2612.11172) · [blog post](https://hendavidov.com/qfd/). Code, results
-and value heads: [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
+and Q heads: [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
 
 Given a trained LLM and a success criterion, QFD raises the rate of successful generations while leaving
 the base model's successful generations unchanged as often as possible. At each decoding step it removes

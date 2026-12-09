@@ -8,7 +8,7 @@ Each decoding step:
 1. `_preprocess` fills, per request, the seed, the absolute position of the token being sampled, whether vLLM
    will keep the sample, the generated-token index and the request's state slot (`_fill_rows`).
 2. `compute_logits` -> `_candidate_step`: the sampling law (temperature, top-k, top-p) is decided
-   on the top-M logits (`ops.candidate_warp`), the value head scores the candidates, z = lm_head(M h) read
+   on the top-M logits (`ops.candidate_warp`), the Q head scores the candidates, z = lm_head(M h) read
    at the candidates, and the step's logits are written (`_step_logits`): -inf outside the support and, on it,
      trunk   the base logits (QFD at every threshold is decided in the sampler, on the same numbers);
      filter  the base logits where z < logit(c) (c per request); if none survives, 0 on the smallest-z token.
