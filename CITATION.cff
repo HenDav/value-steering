@@ -41,7 +41,15 @@ references:
         given-names: Patrick
         affiliation: "University of Oxford"
     year: 2026
-    url: "https://github.com/HenDav/qfd"
+    url: "https://arxiv.org/abs/2612.11172"
+    doi: "10.48550/arXiv.2612.11172"
+    identifiers:
+      - type: other
+        value: "arXiv:2612.11172"
+        description: "arXiv preprint"
+      - type: url
+        value: "https://github.com/HenDav/qfd"
+        description: "Code, results and value heads"
   - type: conference-paper
     title: "Knowing When to Quit: A Principled Framework for Dynamic Abstention in LLM Reasoning"
     authors:

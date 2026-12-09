@@ -62,7 +62,8 @@ without it.
 ## Q-Filtered Decoding
 
 *Q-Filtered Decoding: Tuning LLMs While Retaining Their Strengths.* Hen Davidov\*, Bat-Sheva
-Einbinder\*, Yarin Gal, Yaniv Romano, Yee Whye Teh, Patrick Rebeschini. Preprint, 2026. Code, results
+Einbinder\*, Yarin Gal, Yaniv Romano, Yee Whye Teh, Patrick Rebeschini. Preprint, 2026.
+[arXiv:2612.11172](https://arxiv.org/abs/2612.11172) · [blog post](https://hendavidov.com/qfd/). Code, results
 and value heads: [github.com/HenDav/qfd](https://github.com/HenDav/qfd).
 
 Given a trained LLM and a success criterion, QFD raises the rate of successful generations while leaving
