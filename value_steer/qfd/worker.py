@@ -22,7 +22,7 @@ class QFDWorker(_Worker):
         from .runner import QFDModelRunner
         return QFDModelRunner(self.vllm_config, self.device)
 
-    # --- calls for llm.collective_rpc (feature capture for the value head's training data)
+    # --- calls for llm.collective_rpc (feature capture for the Q head's training data)
     def clear_capture(self) -> None:
         self.model_runner.clear_capture()
 
@@ -32,7 +32,7 @@ class QFDWorker(_Worker):
         return self.model_runner.drain_capture()
 
     def unembedding(self) -> torch.Tensor:
-        """The model's output-embedding weight [V, H] (float16, host): the projection the value head trains
+        """The model's output-embedding weight [V, H] (float16, host): the projection the Q head trains
         against."""
         model = self.model_runner.model
         head = getattr(model, "lm_head", None)

@@ -236,7 +236,7 @@ def _own_update(st, slots, valid, lpi, lmu=None, fallback=None):
 def trunk_step(st: CoupledState, slots, valid, gen, idx, keep, z, raw, T, s_final, g):
     """One step of the base model's pass on the candidates. Returns the column the base model samples.
 
-    idx [R, M] candidate token ids; keep [R, M] the support of the sampling law; z [R, M] value-head logits
+    idx [R, M] candidate token ids; keep [R, M] the support of the sampling law; z [R, M] Q-head logits
     (+inf off the support); raw [R, M] logits before the filter (penalised as the sampler sees them); s_final
     [R, M] final logits (raw / T on the support, -inf off it); g [R, M] the Gumbel noise.
     Every threshold shares s_final + g, so its decision uses the base model's exact numbers."""

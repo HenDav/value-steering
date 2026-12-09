@@ -49,7 +49,7 @@ references:
         description: "arXiv preprint"
       - type: url
         value: "https://github.com/HenDav/qfd"
-        description: "Code, results and value heads"
+        description: "Code, results and Q heads"
   - type: conference-paper
     title: "Knowing When to Quit: A Principled Framework for Dynamic Abstention in LLM Reasoning"
     authors:
